@@ -56,6 +56,41 @@ To answer *"why tune 4 concurrent slots on one 12 GB GPU instead of running 1 ag
 - **Hardware throughput vs. context fatigue:** On a single memory-bandwidth-bound RTX 5070, Solo finished 2m 50s sooner overall because single-slot MoE decode gets full bandwidth and generated fewer verification tokens — but stuffing all 4 subsystems into a single `215K` window introduced context fatigue (`5` real bugs: transaction over-eviction, `capacity=nan`, Python `False == 0` query leak, spurious trailing newline in patcher).
 - **Isolated 4-way swarm wins on code quality & time-to-first-deliverable:** Each subagent kept a fresh reasoning budget, wrote deeper self-tests (e.g., the swarm patcher ran 400 randomized GNU `diff`/`patch` cross-checks on its own), delivered the first module **2.5× sooner (`5m 22s`)**, and cut real bugs by **40% (`3` vs `5`)** — while the exact same config handled both the `215K` solo run and the `317K` 4-way swarm seamlessly.
 
+### 4. Custom CUDA Kernel Patch (`patches/basalt-v0.7.1-nvfp4-swarm-kernels.patch`)
+
+Stock Basalt v0.7.1 had three bottlenecks for 4×256K `--kv nvfp4` swarms on 12 GB GPUs:
+1. **`nvfp4` disabled continuous batching (`kv_batch.hpp`):** slots took sequential solo turns (`4×` dense trunk & LM head bandwidth) instead of sharing one batched CUDA graph.
+2. **12 GB 1-GPU batch windows throttled to 8 rows (`cache_size.cpp`):** `window_rows` dropped to `8` (`2` rows/slot across 4 slots, capping speculative `dl ≤ 2.0`) even though 1-GPU device-planned MoE supports **`16` rows** (`4` rows/slot) for only `+48 MiB` VRAM.
+3. **`nvfp4` cold prefill fell back out of Tensor-Core block-union (`qsa_prompt_union.cu`):** leaving cold prefill at `~6.7K tok/s` instead of `int8`'s `~12K tok/s`.
+
+Our 3-part patch (`15` files, `+387 / -133` lines) wires `qsa_dec_attn_seg_q4` (2 CTAs/SM NVFP4 segment decode), unlocks 16-row 1-GPU batch windows, and adds native NVFP4 (`MODE = 2`, 9× `cp16` / 144 B/row, `42 KB` smem keeping 2 CTAs/SM in `split_d_kernel`) to `qsa_prompt_union.cu` — eliminating the cold-prefill trade-off completely while boosting 4-way decode:
+
+| Benchmark (`256K` ctx, `c=3584 MiB`) | Stock `v0.7.1` `int8` (`s30`) | Stock `v0.7.1` `k8v5` (`s31`) | Stock `v0.7.1` `nvfp4` (`s32`) | **Patched `k02` `k8v5`** | **Patched `k02` `nvfp4`** | Gain vs Stock `nvfp4` |
+|---|---:|---:|---:|---:|---:|---:|
+| **Cold 4×46K Fan-Out Wall** | `17.59 s` | `25.28 s` | `30.01 s` | `23.90 s` | **`17.23–17.29 s`** | **`-42.5%` (`1.74×`)** |
+| **Cold 46K Prefill Rate** | `11.5–12.3K/s` | `7.6–8.1K/s` | `6.57–6.77K/s` | `~8.3K/s` | **`11.6–12.2K/s`** *(peak `13.5K/s`)* | **`+80%`** *(beats `int8`!)* |
+| **Warm 4×46K Turn-2 Eff. Agg** | `124.7 tok/s` | `127.7 tok/s` | `163.1 tok/s` | `136.3 tok/s` | **`172.7–186.2 tok/s`** | **`+14.2%`** *(`+49%` vs `int8`)* |
+| **Warm 4×46K Turn-2 Pure Agg** | `157.8 tok/s` | `176.5 tok/s` | `205.4 tok/s` | **`242.6 tok/s`** | **`228.8–287.1 tok/s`** *(up to `94.6`/slot)* | **`+16–40%`** |
+| **4×216K (`867K`) Load Wall** | *RAM OOM* | `115.74 s` *(swap 100%)* | `133.63 s` | — | **`~80.0 s`** (`11.1K/s` @ 216K!) | **`-40.1%` (`-53.6 s`)** |
+| **4×216K (`867K`) Turn-2 TTFT / Dec** | — | `6.37 s` / `119.2` | `0.50 s` / `155.9` | — | **`0.41 s` / `146.5`** *(peak `197.3`, `5.2 GiB` RAM free)* | **`4/4` needles, `100%` hit** |
+
+**Verification:**
+- `qsa_seg_parity`: **100% bitwise** across NVFP4 (`S=1,2,5,8`), INT8, FP16.
+- `qsa_prompt_attn_parity` (default cap 1280 + `BASALT_QSA_UNION_CAP=1` forcing 100% `split_d_kernel`): **`0` failures**, `0.00051–0.00068` of output scale vs FP64 (tighter than `int8`'s `0.00083–0.0011`), `3.36×–6.68×` kernel speedup over stock NVFP4 (`0.545 ms` vs `0.961 ms` `int8` at `ctx=1500`).
+- `prefill_layout_test` (`900/900` NVFP4 cases), `kv_nvfp4_parity`, `qwen4exp_kv_batch_test`, `batch_window_test`, `batch_graph_memory_test`: **all passed**.
+- End-to-end 12-task Thinking-High + dynamic GPU vision OCR: matches stock `int8` baseline (`8/12`, `3/3` uncensored, `12/12` TTL-LRU, `16/16` Protobuf, `3/3` SQL, `5/5` JSON, `3/3` Math, exact OCR in `1.58 s`) and sustains **`246.1 wall tok/s`** on 4-way 512-token concurrent generation.
+
+**Build from Basalt v0.7.1 source:**
+```bash
+git clone --depth 1 --branch v0.7.1 https://github.com/jesdga95/basalt.git
+cd basalt
+git apply /path/to/qwen4-basalt-12gb-swarm/patches/basalt-v0.7.1-nvfp4-swarm-kernels.patch
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+ninja -C build basalt qsa_seg_parity qsa_prompt_attn_parity qwen4exp_kv_batch_test prefill_layout_test
+```
+
 ---
 
 ## The 4 Non-Obvious Discoveries
@@ -78,7 +113,7 @@ Sweeping `resident-budget-gib` revealed a sharp sweet spot:
 ### 2. `kv: "nvfp4"` + `max-running: 4` Unlocks 914K Elastic VRAM KV + 1.64 GiB Snapshots
 - On `int8` KV, 12 GB VRAM holds `~551K` elastic KV tokens and each `216K` parked conversation snapshot is **`2.63 GiB`** — causing 4×216K to trip the RAM/swap watchdog.
 - On **`nvfp4` KV**, the elastic VRAM pool expands to **`914,176` tokens** (`7.4 GiB` ceiling across 4 slots) and each `216K` snapshot drops to **`1.64 GiB`** — letting all 4 subagents stay parked in RAM + NVMe and restore in **`110–160 ms`** with `4/4` exact needle accuracy.
-- **Honest trade-off:** Cold, uncached prefill on `nvfp4` is **`~6.4K tok/s`** vs **`~11.5K tok/s`** on `int8`. Because warm multi-turn turns hit **99%+ cache**, cold prefill only occurs once at Turn 1 — making `nvfp4` a massive win for 3–4 subagent swarms. If you run only 1–2 streams and do lots of one-shot cold prompts, use `configs/fast-prefill-2x256k-int8.json`.
+- **Honest trade-off (stock v0.7.1 vs patched):** On **stock v0.7.1**, cold uncached prefill on `nvfp4` is `~6.4–6.8K tok/s` vs `~11.5–12.3K tok/s` on `int8` (though warm multi-turn turns hit 99%+ cache). With our [`patches/basalt-v0.7.1-nvfp4-swarm-kernels.patch`](patches/basalt-v0.7.1-nvfp4-swarm-kernels.patch) Tensor-Core block-union NVFP4 kernel, cold `nvfp4` prefill jumps to **`11.6–12.2K tok/s` (peak `13.5K tok/s`, `11.1K tok/s` @ 216K)** — matching/beating `int8` with half the KV footprint! If you stay on stock binaries and run only 1–2 streams of one-shot cold prompts, use `configs/fast-prefill-2x256k-int8.json`.
 
 ### 3. The Conversation-Cache RAM Guard & `checkpoint-pool-mib: 1024`
 - Basalt enforces `parking_floor = max(conversation-cache-min-free-mib, ram-reserve-mib + 1024)`. Leaving `ram-reserve-mib` at default `2048` forces a `3,072 MiB` floor that blocks parking even when `conversation-cache-min-free-mib` is lowered. Setting **`ram-reserve-mib: 1024`** + **`conversation-cache-min-free-mib: 1536`** drops the effective guard cleanly to `2,048 MiB`, unlocking both `6 GiB` RAM parking and `32 GiB` NVMe overflow (`conversation-cache-eviction: "value"`).
@@ -97,8 +132,8 @@ Sweeping `resident-budget-gib` revealed a sharp sweet spot:
 
 | Config File | Use Case | KV | Slots | Exactness | Cold Prefill | 4×216K Swarm |
 |---|---|---|---:|---|---:|---|
-| [`configs/swarm-4x256k-nvfp4.json`](configs/swarm-4x256k-nvfp4.json) | **Daily driver (recommended)** | `nvfp4` | 4 | Exact greedy/JSON; `relaxed-drafting: 0.5` *(lossy on sampling)* | `~6.4K tok/s` | **Yes (`0.40 s` TTFT, `160 tok/s`)** |
-| [`configs/swarm-4x256k-nvfp4-lossless.json`](configs/swarm-4x256k-nvfp4-lossless.json) | **100% lossless swarm** | `nvfp4` | 4 | **100% bit-exact** | `~6.4K tok/s` | **Yes** |
+| [`configs/swarm-4x256k-nvfp4.json`](configs/swarm-4x256k-nvfp4.json) | **Daily driver (recommended)** | `nvfp4` | 4 | Exact greedy/JSON; `relaxed-drafting: 0.5` *(lossy on sampling)* | `~6.7K` stock / **`~12.1K` patched** | **Yes (`0.41 s` TTFT, `147–160 tok/s`)** |
+| [`configs/swarm-4x256k-nvfp4-lossless.json`](configs/swarm-4x256k-nvfp4-lossless.json) | **100% lossless swarm** | `nvfp4` | 4 | **100% bit-exact** | `~6.7K` stock / **`~12.1K` patched** | **Yes** |
 | [`configs/fast-prefill-2x256k-int8.json`](configs/fast-prefill-2x256k-int8.json) | **1–2 streams / max cold prefill** | `int8` | 2 | **100% bit-exact** | **`~11.5–12.2K tok/s`** | 2×256K *(4×216K exceeds 32 GB RAM)* |
 
 > **Compatibility:** All configs work with **any** `Qwen4-35B-A3B` NVFP4 Basalt v0.7+ pack (both the official [`jesdga/Qwen4-35B-A3B-Basalt`](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) and abliterated packs such as [`SC117/Qwen4-35B-A3B-abliterated-Basalt`](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-Basalt)).

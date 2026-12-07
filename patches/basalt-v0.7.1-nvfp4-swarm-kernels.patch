@@ -1,0 +1,1201 @@
+From 05fe0a6da5ee9ea876805c5726a30035e38bbc11 Mon Sep 17 00:00:00 2001
+From: Logan <235766220+ixmxvii-hash@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 17:41:29 -0600
+Subject: [PATCH] qwen4exp: NVFP4 continuous batching, 16-row 1-GPU batch
+ windows, and Tensor-Core NVFP4 union prefill
+
+---
+ .../models/qwen4exp/kernels/qsa_seg.hpp       |   7 +
+ src/models/qwen4exp/cli/kv_batch.hpp          |   7 +-
+ .../qwen4exp/decode/verify/batch_sessions.cpp |  10 +-
+ .../qwen4exp/decode/verify/record_qsa.cpp     |  13 +-
+ src/models/qwen4exp/kernels/qsa_dec_attn.cu   |   7 +
+ .../qwen4exp/kernels/qsa_dec_attn_body.inc    |  39 +++-
+ .../qwen4exp/kernels/qsa_dec_fused_body.inc   |   1 +
+ .../qwen4exp/kernels/qsa_prompt_union.cu      | 197 ++++++++++++------
+ src/models/qwen4exp/load/cache_size.cpp       |  10 +-
+ src/models/qwen4exp/prefill/layout.cpp        |   6 +-
+ src/models/qwen4exp/prefill/qsa.cpp           |   4 +-
+ src/models/qwen4exp/prefill/state.hpp         |   1 +
+ tests/models/qwen4exp/cli/kv_batch_test.cpp   |   6 +-
+ .../kernels/qsa_prompt_attn_parity.cpp        |  99 +++++++--
+ .../qwen4exp/kernels/qsa_seg_parity.cpp       | 113 ++++++----
+ 15 files changed, 387 insertions(+), 133 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/kernels/qsa_seg.hpp b/include/basalt/models/qwen4exp/kernels/qsa_seg.hpp
+index 47161b0..3f39e65 100644
+--- a/include/basalt/models/qwen4exp/kernels/qsa_seg.hpp
++++ b/include/basalt/models/qwen4exp/kernels/qsa_seg.hpp
+@@ -41,6 +41,8 @@ struct QsaSegSlot {
+     int8_t *k_q = nullptr, *v_q = nullptr;            ///< INT8 codes
+     uint16_t *k_scale = nullptr, *v_scale = nullptr;
+     uint8_t *k_q80 = nullptr, *v_q51 = nullptr;       ///< K8V5 blocks, or null
++    uint8_t *k_q4 = nullptr, *v_q4 = nullptr;         ///< Q4_0 / NVFP4 blocks, or null
++    bool kv_fp4 = false;                              ///< true for NVFP4 blocks, false for Q4_0
+     int32_t* page_table = nullptr;
+     KvHostPools host;                                 ///< the host copy; all null when resident
+     KvStreamMap map;                                  ///< a streamed slot's residency map; null `ctl` when resident
+@@ -54,6 +56,7 @@ struct QsaSegSlot {
+         QsaAttnPools p;
+         p.k_pool = k_pool; p.v_pool = v_pool; p.k_q = k_q; p.v_q = v_q; p.k_scale = k_scale; p.v_scale = v_scale;
+         p.k_q80 = k_q80; p.v_q51 = v_q51;
++        p.k_q4 = k_q4; p.v_q4 = v_q4; p.kv_fp4 = kv_fp4;
+         p.page_table = page_table;
+         return p;
+     }
+@@ -103,6 +106,10 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
+                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                       const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr);
+ 
++/// qsa_dec_attn over rows of different sequences for rotated Q4_0 / NVFP4 pools (bit-identical to solo Q4_0 / NVFP4).
++void qsa_dec_attn_seg_q4(const float* q, const QsaSegTable& t, bool kv_fp4, const int32_t* ids, const int32_t* steps,
++                         int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
++
+ /// qsa_decode_attn_batch over rows of different sequences for K8V5 pools (bit-identical to solo K8V5).
+ void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_t* ids, const int32_t* steps,
+                               int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+diff --git a/src/models/qwen4exp/cli/kv_batch.hpp b/src/models/qwen4exp/cli/kv_batch.hpp
+index 053b2b5..676b6c8 100644
+--- a/src/models/qwen4exp/cli/kv_batch.hpp
++++ b/src/models/qwen4exp/cli/kv_batch.hpp
+@@ -4,11 +4,10 @@
+ 
+ namespace basalt::models::qwen4exp::cli {
+ 
+-// Batch windows (several slots' rows in one window) run on INT8 or K8V5 K/V (resident or streamed), or on resident FP16
+-// with the FP16 segment K/V append. The other formats (rotated 4-bit, K8V4) have no segment attention kernels: their
+-// slots take turns on the verifier's solo windows.
++// Batch windows (several slots' rows in one window) run on INT8 or K8V5 K/V (resident or streamed), or on resident
++// FP16 / Q4_0 / NVFP4 K/V. K8V4 and streamed FP16/Q4_0/NVFP4 take turns on the verifier's solo windows.
+ inline bool kv_has_batch_kernels(const std::string& kv, int kv_resident) {
+-    return kv == "int8" || kv == "k8v5" || (kv == "fp16" && kv_resident == 0);
++    return kv == "int8" || kv == "k8v5" || ((kv == "fp16" || kv == "q4_0" || kv == "nvfp4") && kv_resident == 0);
+ }
+ 
+ }  // namespace basalt::models::qwen4exp::cli
+diff --git a/src/models/qwen4exp/decode/verify/batch_sessions.cpp b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+index 97d03f4..07550e2 100644
+--- a/src/models/qwen4exp/decode/verify/batch_sessions.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+@@ -73,13 +73,14 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string&
+         for (int64_t m = 0; m < l; ++m) qi += is_qsa_layer(*g_, m) ? 1 : 0;
+         for (SessionState* x : slots) {
+             const QsaState& st = x->qsa_states[qi];
+-            if (st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) {
+-                err = "verify: batch windows need INT8, K8V5 or resident FP16 K/V";
++            const bool q4_ok = st.kv_q4 && st.kv_rot && st.kv_mode == 0 && st.host.k_q4 == nullptr;
++            if (st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5 && !q4_ok) || st.kv_hybrid || (st.kv_q4 && !q4_ok)) {
++                err = "verify: batch windows need INT8, K8V5, resident Q4_0/NVFP4 or resident FP16 K/V";
+                 return false;
+             }
+-            // FP16 is supported by the batch chain only resident: the streamed resolve copies INT8 or K8V5 pools.
++            // FP16 and Q4_0/NVFP4 are supported by the batch chain only resident: the streamed resolve copies INT8 or K8V5 pools.
+             if (!st.kv_int8 && !st.kv_k8v5 && st.kv_mode != 0) {
+-                err = "verify: a batch window's FP16 K/V must be resident (drop --kv-resident)";
++                err = "verify: a batch window's FP16/Q4/NVFP4 K/V must be resident (drop --kv-resident)";
+                 return false;
+             }
+             if ((st.kv_int8 || st.kv_k8v5) && st.kv_mode == 1 && st.n_slots < basalt::kernels::kKvStreamMinSlots) {
+@@ -126,6 +127,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string&
+                 QsaSegSlot& e = hs[(size_t) i];
+                 e.k_pool = st.k_pool; e.v_pool = st.v_pool; e.k_q = st.k_q; e.v_q = st.v_q;
+                 e.k_scale = st.k_scale; e.v_scale = st.v_scale; e.k_q80 = st.k_q80; e.v_q51 = st.v_q51;
++                e.k_q4 = st.k_q4; e.v_q4 = st.v_q4; e.kv_fp4 = st.kv_fp4;
+                 e.page_table = st.page_table; e.host = st.host;
+                 if (st.kv_mode == 1) e.map = st.map;   // a resident slot keeps the null map the resolve skips
+                 e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled;
+diff --git a/src/models/qwen4exp/decode/verify/record_qsa.cpp b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+index c5b389d..cb809bc 100644
+--- a/src/models/qwen4exp/decode/verify/record_qsa.cpp
++++ b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+@@ -50,9 +50,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+     const bool qb = n > 1 && !st.kv_q4;
+     // the K norm + RoPE, the INT8 (or a resident FP16 batch window's) appends, the tail snapshot and the
+     // indexer appends of the group's rows in one launch, the same bits
+-    const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
++    const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && !st.kv_q4 && st.kv_mode == 0;
+     const bool k8v5_batch = v_.batch_rec_ && st.kv_k8v5;
+-    const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
++    const bool q4_batch = v_.batch_rec_ && st.kv_q4 && st.kv_rot && st.kv_mode == 0 && st.host.k_q4 == nullptr;
++    const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch || q4_batch) &&
+                            qsa_dec_fused_supported(s);
+     // --kv q4_0 in the same prelude: the rotation and the Q4_0 pack live in that launch, so the layer stops paying
+     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. Mode 0 only; a streamed q4_0
+@@ -85,12 +86,12 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+         qp.q_full = v_.qfull_; qp.qcur = v_.qcur_; qp.pos_q = v_.pos_;
+         qp.q_norm = (const float*) wqn->data; qp.q_idx = v_.qidx_; qp.pos_i = pos_i;
+         qp.idx_q_norm = (const float*) wiqn->data; qp.eps = EPS;
+-        qp.rot = fused_q4 || k8v5_batch;   // q4_0 and k8v5 store rotated keys, so the query rotates with them
++        qp.rot = fused_q4 || k8v5_batch || q4_batch;   // q4_0, nvfp4 and k8v5 store rotated keys, so the query rotates with them
+         return qp;
+     };
+     // K, V and the indexer key/query each on a branch of their own, beside the query (one row: the
+     // multi-row GEMV is the one-row one)
+-    const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
++    const bool qsaf_wide = ((fused_pre && (qb || n == 1 || q4_batch)) || fused_q4) && v_.qs_[0] != nullptr;
+     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
+     // attention chunks
+     const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
+@@ -308,6 +309,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+         stamp(l, 12);
+         if (st.kv_k8v5) {
+             qsa_decode_attn_seg_k8v5(v_.qcur_, seg_tab, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs);
++        } else if (st.kv_q4) {
++            qsa_dec_attn_seg_q4(v_.qcur_, seg_tab, st.kv_fp4, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs);
+         } else {
+             gated_merge = true;
+             attn_q8 = true;
+@@ -350,7 +353,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+     if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(v_.attn_, (int64_t) n * NH, cs);   // back: H^-1 = H
+     if (qhalf && !chunk_attn) cudaStreamWaitEvent(cs, v_.qev_[1], 0);
+     if (gated_merge) {}   // the merge wrote attn32_
+-    else if (qb) native_qsa_gate_apply(v_.attn_, v_.qfull_, v_.attn32_,
++    else if (qb || q4_batch) native_qsa_gate_apply(v_.attn_, v_.qfull_, v_.attn32_,
+                                   (int) (n * NH), (int) HD, cs);
+     else
+     for (int t = 0; t < T; ++t) {
+diff --git a/src/models/qwen4exp/kernels/qsa_dec_attn.cu b/src/models/qwen4exp/kernels/qsa_dec_attn.cu
+index cf8eec6..e1f4815 100644
+--- a/src/models/qwen4exp/kernels/qsa_dec_attn.cu
++++ b/src/models/qwen4exp/kernels/qsa_dec_attn.cu
+@@ -69,5 +69,12 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
+         default: q4_flash::qsa_dec_attn_seg(q, t, int8, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq);
+     }
+ }
++void qsa_dec_attn_seg_q4(const float* q, const QsaSegTable& t, bool kv_fp4, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
++    switch (shape_index()) {
++        case kMoeShape: q4_moe::qsa_dec_attn_seg_q4(q, t, kv_fp4, ids, steps, cap, s, scratch, attn, n_q, stream); break;
++        case kA3bShape: q4_moe::qsa_dec_attn_seg_q4(q, t, kv_fp4, ids, steps, cap, s, scratch, attn, n_q, stream); break;
++        default: q4_flash::qsa_dec_attn_seg_q4(q, t, kv_fp4, ids, steps, cap, s, scratch, attn, n_q, stream);
++    }
++}
+ 
+ }  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/kernels/qsa_dec_attn_body.inc b/src/models/qwen4exp/kernels/qsa_dec_attn_body.inc
+index 294c658..5dd4b09 100644
+--- a/src/models/qwen4exp/kernels/qsa_dec_attn_body.inc
++++ b/src/models/qwen4exp/kernels/qsa_dec_attn_body.inc
+@@ -720,7 +720,7 @@ __global__ void __launch_bounds__(THREADS) draft_merge(AttnArgs a) {
+ // the int8 rows' block is small enough for two per multiprocessor: a decode window's chunk blocks (3 queries x 2 KV heads x
+ // 33 chunks) then all run at once
+ template <int KV_MODE, bool SEG>
+-__global__ void __launch_bounds__(THREADS, KV_MODE == 1 ? 2 : 1) attn_chunk_v2(AttnArgs a) {
++__global__ void __launch_bounds__(THREADS, (KV_MODE == 1 || KV_MODE == 5 || KV_MODE == 6) ? 2 : 1) attn_chunk_v2(AttnArgs a) {
+     extern __shared__ __align__(16) unsigned char smem_raw[];
+     pdl_launch_dependents();
+     pdl_wait();
+@@ -1301,4 +1301,41 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
+     }
+ }
+ 
++void qsa_dec_attn_seg_q4(const float* q, const QsaSegTable& t, bool kv_fp4, const int32_t* ids, const int32_t* steps,
++                         int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
++    if (n_q <= 0) return;
++    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
++        n_q > 65535 || t.n_rows < n_q) {
++        basalt::log::error("basalt", "qsa_dec_attn_seg_q4: unsupported geometry, table or buffers");
++        std::exit(1);
++    }
++    AttnArgs a;
++    a.q = q; a.tab = t; a.ids = ids; a.steps = steps;
++    a.n_kv_heads = (int) s.n_head_kv; a.page_size = (int) s.page_size;
++    a.n_chunks = (int) ((cap + CHUNK - 1) / CHUNK); a.cap = (int) cap;
++    a.stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
++    a.scale = 1.0f / sqrtf((float) HD);
++    a.scratch = scratch; a.attn = attn;
++    a.q_full = nullptr; a.attn_gated = nullptr; a.xq = nullptr;
++    cudaStream_t st = (cudaStream_t) stream;
++    const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
++    if (kv_fp4) {
++        constexpr size_t bytes = sizeof(ChunkSmem<6>);
++        opt_in<8>(attn_chunk_v2<6, true>, bytes);
++        launch_pdl(attn_chunk_v2<6, true>, grid, dim3(THREADS), bytes, st, a);
++    } else {
++        constexpr size_t bytes = sizeof(ChunkSmem<5>);
++        opt_in<7>(attn_chunk_v2<5, true>, bytes);
++        launch_pdl(attn_chunk_v2<5, true>, grid, dim3(THREADS), bytes, st, a);
++    }
++    const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS) * sizeof(float);
++    opt_in_merge<1>(attn_merge_v2, mbytes);
++    launch_pdl(attn_merge_v2, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) {
++        basalt::log::error("basalt", "qsa_dec_attn_seg_q4: %s", cudaGetErrorString(e));
++        std::exit(1);
++    }
++}
++
+ }  // namespace Q4_NS
+diff --git a/src/models/qwen4exp/kernels/qsa_dec_fused_body.inc b/src/models/qwen4exp/kernels/qsa_dec_fused_body.inc
+index a4229f7..fae8697 100644
+--- a/src/models/qwen4exp/kernels/qsa_dec_fused_body.inc
++++ b/src/models/qwen4exp/kernels/qsa_dec_fused_body.inc
+@@ -351,6 +351,7 @@ __global__ void __launch_bounds__(THREADS) kv_post_kernel(QsaDecKvPost a, int n,
+ __device__ __forceinline__ void take_slot(QsaDecKvPost& a, const QsaSegSlot& sl) {
+     a.k_q = sl.k_q; a.v_q = sl.v_q; a.k_scale = sl.k_scale; a.v_scale = sl.v_scale;
+     a.k_q80 = sl.k_q80; a.v_q51 = sl.v_q51;
++    a.k_q4 = sl.k_q4; a.v_q4 = sl.v_q4; a.kv_fp4 = sl.kv_fp4;
+     a.k_pool = sl.k_pool; a.v_pool = sl.v_pool; a.page_table = sl.page_table;
+     a.host = sl.host; a.tail = sl.tail; a.dead = sl.dead; a.pooled = sl.pooled; a.block_pos = sl.block_pos;
+     a.max_cells = sl.max_cells; a.pooled_stride = sl.pooled_stride;
+diff --git a/src/models/qwen4exp/kernels/qsa_prompt_union.cu b/src/models/qwen4exp/kernels/qsa_prompt_union.cu
+index 215b070..06bb296 100644
+--- a/src/models/qwen4exp/kernels/qsa_prompt_union.cu
++++ b/src/models/qwen4exp/kernels/qsa_prompt_union.cu
+@@ -10,6 +10,8 @@
+ // per query.
+ #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
++#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
++#include "basalt/kernels/kv_fp4.cuh"
+ #include "basalt/log.hpp"
+ #include "basalt/prefill/i8_rows.cuh"
+ 
+@@ -127,6 +129,34 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
+ __device__ __forceinline__ float bf_lo(unsigned w) { return __uint_as_float(w << 16); }
+ __device__ __forceinline__ float bf_hi(unsigned w) { return __uint_as_float(w & 0xffff0000u); }
+ 
++// Decode one 18-byte NVFP4 block_q4_0 (32 values: two 16-value E4M3-scaled E2M1 groups) from shared memory
++// into swizzled FP16 `dec` at (row, b * 32 .. b * 32 + 31).
++__device__ __forceinline__ void expand_nvfp4_block(const uint8_t* codes, uint16_t* dec, int row, int b) {
++    const uint8_t* blk = codes + row * 144 + b * 18;
++    const uint16_t d = *reinterpret_cast<const uint16_t*>(blk);
++    const float s0 = kv4_e4m3_value(d & 0xffu) * 16384.0f;
++    const float s1 = kv4_e4m3_value(d >> 8) * 16384.0f;
++    const uint16_t* qp = reinterpret_cast<const uint16_t*>(blk + 2);
++#pragma unroll
++    for (int k = 0; k < 2; ++k) {
++        unsigned lo_out[4], hi_out[4];
++#pragma unroll
++        for (int e = 0; e < 4; ++e) {
++            const uint32_t w = qp[k * 4 + e];
++            const uint32_t b0 = w & 0xffu;
++            const uint32_t b1 = w >> 8;
++            lo_out[e] = pack_h2(kv4_e2m1_value14(b0 & 15u) * s0, kv4_e2m1_value14(b1 & 15u) * s0);
++            hi_out[e] = pack_h2(kv4_e2m1_value14(b0 >> 4) * s1, kv4_e2m1_value14(b1 >> 4) * s1);
++        }
++        const int d_lo = b * 32 + k * 8;
++        const int d_hi = d_lo + 16;
++        *reinterpret_cast<uint4*>(dec + row * 256 + swz(row, d_lo)) =
++            make_uint4(lo_out[0], lo_out[1], lo_out[2], lo_out[3]);
++        *reinterpret_cast<uint4*>(dec + row * 256 + swz(row, d_hi)) =
++            make_uint4(hi_out[0], hi_out[1], hi_out[2], hi_out[3]);
++    }
++}
++
+ // ---- the union of a tile's selections: ascending blocks, a byte of membership per cell ----
+ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+                                                     int n_q, int cap, int limit, UnionTile* __restrict__ tiles) {
+@@ -223,16 +253,18 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__
+ }
+ 
+ // ---- the attention over a tile's union: one CTA per (tile, KV head), a warp per query ----
+-template <bool Q8>
++// MODE: 0 = FP16, 1 = INT8, 2 = NVFP4 (packed 144 B/row in block_q4_0 geometry)
++template <int MODE>
+ struct UnionSmem {
+-    static constexpr int N = Q8 ? 64 : 32;   // keys a stage
++    static constexpr bool PACKED = MODE != 0;
++    static constexpr int N = PACKED ? 64 : 32;   // keys a stage
+     union {
+         struct {
+-            // Q8: dec holds the decoded FP16 tile (K, then V); the packed slot behind it the next codes and scales.
++            // PACKED (INT8/NVFP4): dec holds the decoded FP16 tile (K, then V); the packed slot behind it the next codes/scales.
+             // FP16: K in dec[0, N*256), V in dec[N*256, 2*N*256).
+-            alignas(16) uint16_t dec[Q8 ? N * 256 : 2 * N * 256];
+-            alignas(16) uint8_t codes[Q8 ? N * 256 : 16];
+-            alignas(16) uint16_t scales[Q8 ? N * 4 : 8];
++            alignas(16) uint16_t dec[PACKED ? N * 256 : 2 * N * 256];
++            alignas(16) uint8_t codes[MODE == 1 ? N * 256 : MODE == 2 ? N * 144 : 16];
++            alignas(16) uint16_t scales[MODE == 1 ? N * 4 : 8];
+         } c;
+         alignas(16) uint16_t queries[8 * UHEADS * 256];
+     };
+@@ -240,12 +272,12 @@ struct UnionSmem {
+     unsigned mask[N / 4];
+ };
+ 
+-template <bool Q8, bool GATE, bool BF>
++template <int MODE, bool GATE, bool BF>
+ __global__ void __launch_bounds__(256, 1)
+     union_attn_kernel(const void* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles, int n_q,
+                       int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
+                       uint16_t* __restrict__ o16, RowQ rq) {
+-    using S = UnionSmem<Q8>;
++    using S = UnionSmem<MODE>;
+     constexpr int N = S::N;
+     extern __shared__ __align__(16) unsigned char smem_raw[];
+     S& s = *reinterpret_cast<S*>(smem_raw);
+@@ -327,9 +359,9 @@ __global__ void __launch_bounds__(256, 1)
+         }
+         __syncthreads();
+     };
+-    // Q8: codes and scales into the packed slot; FP16: rows into dec (K first half, V second)
++    // PACKED (Q8/NVFP4): codes (and scales) into the packed slot; FP16: rows into dec (K first half, V second)
+     auto stage = [&](bool key) {
+-        if constexpr (Q8) {
++        if constexpr (MODE == 1) {
+             const int8_t* codes = key ? kq : vq;
+             const uint16_t* sc = key ? ksc : vsc;
+             for (int i = t; i < N * 16; i += 256) {
+@@ -344,6 +376,15 @@ __global__ void __launch_bounds__(256, 1)
+                 if (r >= 0) cp8(s.c.scales + t * 4, sc + (size_t) r * 4);
+                 else *reinterpret_cast<uint2*>(s.c.scales + t * 4) = make_uint2(0, 0);
+             }
++        } else if constexpr (MODE == 2) {
++            const uint8_t* codes = key ? p.k_q4 : p.v_q4;
++            for (int i = t; i < N * 9; i += 256) {
++                const int row = i / 9, c = i % 9;
++                const long long r = s.rows[row];
++                uint8_t* dst = s.c.codes + row * 144 + c * 16;
++                if (r >= 0) cp16(dst, codes + (size_t) r * 144 + c * 16);
++                else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
++            }
+         } else {
+             const uint16_t* pool = key ? kh : vh;
+             uint16_t* base = s.c.dec + (key ? 0 : N * 256);
+@@ -356,9 +397,9 @@ __global__ void __launch_bounds__(256, 1)
+             }
+         }
+     };
+-    // Q8: the packed codes times their per-64 scale, as FP16, into dec (exact codes 1024 + (c + 128) - 1152)
++    // Q8/NVFP4: packed codes into swizzled FP16 dec
+     auto expand = [&]() {
+-        if constexpr (Q8) {
++        if constexpr (MODE == 1) {
+             for (int i = t; i < N * 32; i += 256) {
+                 const int row = i / 32, d = (i % 32) * 8;
+                 const uint2 packed = *reinterpret_cast<const uint2*>(s.c.codes + row * 256 + d);
+@@ -378,6 +419,13 @@ __global__ void __launch_bounds__(256, 1)
+                 *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = make_uint4(out[0], out[1], out[2], out[3]);
+             }
+             __syncthreads();
++        } else if constexpr (MODE == 2) {
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int bi = j * 256 + t;
++                expand_nvfp4_block(s.c.codes, s.c.dec, bi >> 3, bi & 7);
++            }
++            __syncthreads();
+         }
+     };
+ 
+@@ -397,9 +445,8 @@ __global__ void __launch_bounds__(256, 1)
+     for (int start = 0; start < end; start += N) {
+         cp_wait0();
+         __syncthreads();
+-        expand();   // K decoded (Q8)
+-        if constexpr (Q8) stage(false);   // V's codes into the packed slot
+-        else stage(false);
++        expand();   // K decoded (PACKED)
++        stage(false);   // V's codes into the packed slot (or FP16 second half)
+         cp_commit();
+         // a stage none of this warp's query's cells reach leaves its state as it is (alpha 1, p 0): skip its MMAs
+         const bool mine = __any_sync(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x01010101u << warp)));
+@@ -425,8 +472,8 @@ __global__ void __launch_bounds__(256, 1)
+         }
+         cp_wait0();
+         __syncthreads();   // every warp's QK is done with K; V has arrived
+-        expand();          // V decoded (Q8)
+-        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
++        expand();          // V decoded (PACKED)
++        const uint16_t* vs = s.c.dec + (S::PACKED ? 0 : N * 256);
+         if (start + N < end) {
+             publish(ahead);   // FP16: the K half is free, QK is done in every warp (the sync above)
+             stage(true);
+@@ -542,14 +589,15 @@ __global__ void __launch_bounds__(256, 1)
+ // warps as four sequence warps (16 keys of a 64-key stage each) times two D warps (a half of the head dimension each).
+ // The D warps of a sequence warp add their partial logits through shared memory, then each accumulates its half of the
+ // value rows; the four sequence states merge at the end. Every MMA column is a query head (QK = K Q^T, PV = V^T P).
+-template <bool Q8>
++template <int MODE>
+ struct SplitSmem {
++    static constexpr bool PACKED = MODE != 0;
+     static constexpr int N = 64;
+     union {
+         struct {
+-            alignas(16) uint16_t dec[Q8 ? N * 256 : 2 * N * 256];
+-            alignas(16) uint8_t codes[Q8 ? N * 256 : 16];
+-            alignas(16) uint16_t scales[Q8 ? N * 4 : 8];
++            alignas(16) uint16_t dec[PACKED ? N * 256 : 2 * N * 256];
++            alignas(16) uint8_t codes[MODE == 1 ? N * 256 : MODE == 2 ? N * 144 : 16];
++            alignas(16) uint16_t scales[MODE == 1 ? N * 4 : 8];
+         } c;
+         alignas(16) uint16_t queries[UHEADS * 256];
+         struct {
+@@ -558,17 +606,18 @@ struct SplitSmem {
+         } fin;
+     };
+ };
+-// INT8: two CTAs an SM (sm_120 has 100 KiB of shared memory an SM, 1 KiB of it reserved per CTA); the D warps' logits
+-// go through each warp's expired K slice (NInfer's ReuseKeyTile) to stay within it
+-static_assert(sizeof(SplitSmem<true>) + 64 <= 50176, "split-D INT8 shared memory past two CTAs an SM");
++// INT8 and NVFP4: two CTAs an SM (sm_120 has 100 KiB of shared memory an SM, 1 KiB of it reserved per CTA); the D warps'
++// logits go through each warp's expired K slice (NInfer's ReuseKeyTile) to stay within it
++static_assert(sizeof(SplitSmem<1>) + 64 <= 50176, "split-D INT8 shared memory past two CTAs an SM");
++static_assert(sizeof(SplitSmem<2>) + 64 <= 50176, "split-D NVFP4 shared memory past two CTAs an SM");
+ 
+-template <bool Q8, bool GATE, bool BF>
++template <int MODE, bool GATE, bool BF>
+ __global__ void __launch_bounds__(256, 2)
+     split_d_kernel(const void* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+                    const int32_t* __restrict__ steps, int cap, const UnionTile* __restrict__ tiles, int n_q,
+                    int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
+                    uint16_t* __restrict__ o16, RowQ rq) {
+-    using S = SplitSmem<Q8>;
++    using S = SplitSmem<MODE>;
+     constexpr int N = S::N;
+     extern __shared__ __align__(16) unsigned char smem_raw[];
+     S& s = *reinterpret_cast<S*>(smem_raw);
+@@ -630,7 +679,7 @@ __global__ void __launch_bounds__(256, 2)
+         return cell != kNoCell ? (page * n_kv_heads + head) * page_size + (cell % page_size) : -1;
+     };
+     auto stage = [&](bool key, int rows) {
+-        if constexpr (Q8) {
++        if constexpr (MODE == 1) {
+             const int8_t* codes = key ? p.k_q : p.v_q;
+             const uint16_t* sc = key ? p.k_scale : p.v_scale;
+             // each D warp stages its own half's codes and scales: the half it decodes for K
+@@ -647,6 +696,21 @@ __global__ void __launch_bounds__(256, 2)
+                 if (rows >= 0) cp4(dst, sc + (size_t) rows * 4 + slice * 2);
+                 else *reinterpret_cast<unsigned*>(dst) = 0u;
+             }
++        } else if constexpr (MODE == 2) {
++            const uint8_t* codes = key ? p.k_q4 : p.v_q4;
++            // each D warp stages its own 72-byte half (4 x 18B blocks = 9 x 8B) for its 16 rows
++#pragma unroll
++            for (int j = 0; j < 5; ++j) {
++                const int i = j * 32 + lane;
++                const int k = i < 16 * 9 ? i / 9 : 0;
++                const int c = i < 16 * 9 ? i % 9 : 0;
++                const int r = __shfl_sync(0xffffffffu, rows, k);
++                if (i < 16 * 9) {
++                    uint8_t* dst = s.c.codes + (first_key + k) * 144 + slice * 72 + c * 8;
++                    if (r >= 0) cp8(dst, codes + (size_t) r * 144 + slice * 72 + c * 8);
++                    else *reinterpret_cast<uint2*>(dst) = make_uint2(0, 0);
++                }
++            }
+         } else {
+             const uint16_t* pool = key ? p.k_pool : p.v_pool;
+             uint16_t* base = s.c.dec + (key ? 0 : N * 256);
+@@ -662,7 +726,7 @@ __global__ void __launch_bounds__(256, 2)
+     };
+     // decodes one D half of the pair's 16 rows (the swizzle stays inside the half)
+     auto expand = [&](int half) {
+-        if constexpr (Q8) {
++        if constexpr (MODE == 1) {
+ #pragma unroll
+             for (int j = 0; j < 8; ++j) {
+                 const int row = first_key + j * 2 + (lane >> 4), d = half * 128 + (lane & 15) * 8;
+@@ -682,6 +746,12 @@ __global__ void __launch_bounds__(256, 2)
+                 }
+                 *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = make_uint4(out[0], out[1], out[2], out[3]);
+             }
++        } else if constexpr (MODE == 2) {
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int bi = j * 32 + lane;
++                expand_nvfp4_block(s.c.codes, s.c.dec, first_key + (bi >> 2), half * 4 + (bi & 3));
++            }
+         }
+     };
+ 
+@@ -735,7 +805,7 @@ __global__ void __launch_bounds__(256, 2)
+         __syncwarp();
+         expand(slice ^ 1);
+         pair_sync();   // V decoded (and the K area's logits read before the next K lands)
+-        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
++        const uint16_t* vs = s.c.dec + (S::PACKED ? 0 : N * 256);
+         if (start + N < end) {
+             rows = make_row(a_cell, a_page);
+             stage(true, rows);
+@@ -870,15 +940,15 @@ __global__ void __launch_bounds__(256, 2)
+ 
+ // The shared-memory opt-in of a kernel, once a device (it also loads the kernel: lazy loading takes tens of milliseconds
+ // at the first call, which qsa_prompt_union_warm moves to the start)
+-template <bool Q8, bool GATE, bool BF>
++template <int MODE, bool GATE, bool BF>
+ bool split_d_ready() {
+     static std::atomic<bool> attr[64];
+     int dev = 0;
+     cudaGetDevice(&dev);
+     if (dev < 0 || dev >= 64) return false;
+     if (!attr[dev].load(std::memory_order_acquire)) {
+-        if (cudaFuncSetAttribute(split_d_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+-                                 (int) sizeof(SplitSmem<Q8>)) != cudaSuccess) {
++        if (cudaFuncSetAttribute(split_d_kernel<MODE, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
++                                 (int) sizeof(SplitSmem<MODE>)) != cudaSuccess) {
+             cudaGetLastError();
+             return false;
+         }
+@@ -886,15 +956,15 @@ bool split_d_ready() {
+     }
+     return true;
+ }
+-template <bool Q8, bool GATE, bool BF>
++template <int MODE, bool GATE, bool BF>
+ bool union_attn_ready() {
+     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
+     int dev = 0;
+     cudaGetDevice(&dev);
+     if (dev < 0 || dev >= 64) return false;
+     if (!attr[dev].load(std::memory_order_acquire)) {
+-        if (cudaFuncSetAttribute(union_attn_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+-                                 (int) sizeof(UnionSmem<Q8>)) != cudaSuccess) {
++        if (cudaFuncSetAttribute(union_attn_kernel<MODE, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
++                                 (int) sizeof(UnionSmem<MODE>)) != cudaSuccess) {
+             cudaGetLastError();
+             return false;
+         }
+@@ -903,24 +973,24 @@ bool union_attn_ready() {
+     return true;
+ }
+ 
+-template <bool Q8, bool GATE, bool BF>
++template <int MODE, bool GATE, bool BF>
+ bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                     const UnionTile* tiles, int64_t n_q, const QsaShapes& s, float* attn, const void* qf,
+                     uint16_t* o16, RowQ rq, cudaStream_t st) {
+-    if (!split_d_ready<Q8, GATE, BF>()) return false;
+-    const int bytes = (int) sizeof(SplitSmem<Q8>);
++    if (!split_d_ready<MODE, GATE, BF>()) return false;
++    const int bytes = (int) sizeof(SplitSmem<MODE>);
+     // one KV head's pages stay resident across neighboring query CTAs (z is the head)
+-    split_d_kernel<Q8, GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
++    split_d_kernel<MODE, GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
+         q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
+     return true;
+ }
+ 
+-template <bool Q8, bool GATE, bool BF>
++template <int MODE, bool GATE, bool BF>
+ bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
+                  const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
+-    if (!union_attn_ready<Q8, GATE, BF>()) return false;
+-    const int bytes = (int) sizeof(UnionSmem<Q8>);
+-    union_attn_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
++    if (!union_attn_ready<MODE, GATE, BF>()) return false;
++    const int bytes = (int) sizeof(UnionSmem<MODE>);
++    union_attn_kernel<MODE, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
+         q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
+     return true;
+ }
+@@ -935,9 +1005,13 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
+         !steps || !pools.page_table || cap > 4 * 513 || scratch == nullptr ||
+         scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) || (q_codes && (!q_full || !q_scales || s.n_head_kv > 8)))
+         return false;
+-    if (pools.k_q80 || pools.k_q4 || pools.v_q4 || pools.v_q51) return false;
+-    const bool q8 = pools.k_q != nullptr;
+-    if (q8 ? (!pools.v_q || !pools.k_scale || !pools.v_scale) : (!pools.k_pool || !pools.v_pool)) return false;
++    if (pools.k_q80 || pools.v_q51) return false;
++    const bool fp4 = pools.k_q4 != nullptr && pools.v_q4 != nullptr && pools.kv_fp4;
++    if (!fp4 && (pools.k_q4 || pools.v_q4)) return false;
++    const bool q8 = !fp4 && pools.k_q != nullptr;
++    if (!fp4 && (q8 ? (!pools.v_q || !pools.k_scale || !pools.v_scale) : (!pools.k_pool || !pools.v_pool))) return false;
++    const bool gate = q_full != nullptr;
++    if (fp4 && (gate || BF)) return false;
+     cudaStream_t st = (cudaStream_t) stream;
+     UnionTile* tiles = reinterpret_cast<UnionTile*>(((uintptr_t) scratch + 255) & ~(uintptr_t) 255);
+     const int groups = (int) ((n_q + UQ - 1) / UQ);
+@@ -951,17 +1025,22 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
+         return v < 1 ? 1 : v > ULIMIT ? ULIMIT : v;
+     }();
+     union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
+-    const bool gate = q_full != nullptr;
+     bool ok;
+     // the tiles within the cap walk their union; the wider ones take split-D, per query
+-    if (q8) ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+-                            launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+-                      : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+-                            launch_split_d<true, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+-    else ok = gate ? launch_attn<false, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+-                         launch_split_d<false, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+-                   : launch_attn<false, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+-                         launch_split_d<false, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
++    if (fp4) {
++        if constexpr (!BF)
++            ok = launch_attn<2, false, false>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
++                 launch_split_d<2, false, false>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
++        else
++            ok = false;
++    } else if (q8) ok = gate ? launch_attn<1, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
++                                   launch_split_d<1, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
++                             : launch_attn<1, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
++                                   launch_split_d<1, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
++    else ok = gate ? launch_attn<0, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
++                         launch_split_d<0, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
++                   : launch_attn<0, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
++                         launch_split_d<0, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) {
+         basalt::log::error("basalt", "qsa_prompt_attn_union: %s", cudaGetErrorString(e));
+@@ -976,9 +1055,11 @@ void qsa_prompt_union_warm() {
+     cudaFuncAttributes a;
+     (void) cudaFuncGetAttributes(&a, union_kernel);
+     (void) cudaGetLastError();
+-    // the int8 KV's gated kernels (the prompt's default): their first call otherwise loads them inside the first prompt
+-    (void) union_attn_ready<true, true, true>();
+-    (void) split_d_ready<true, true, true>();
++    // the int8 KV's gated kernels (the prompt's default) and NVFP4's ungated kernels
++    (void) union_attn_ready<1, true, true>();
++    (void) split_d_ready<1, true, true>();
++    (void) union_attn_ready<2, false, false>();
++    (void) split_d_ready<2, false, false>();
+ }
+ uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
+     // the tiles, then RowQ's per-row counters and part amaxes (up to 8 KV heads)
+diff --git a/src/models/qwen4exp/load/cache_size.cpp b/src/models/qwen4exp/load/cache_size.cpp
+index 5dafb48..be91107 100644
+--- a/src/models/qwen4exp/load/cache_size.cpp
++++ b/src/models/qwen4exp/load/cache_size.cpp
+@@ -140,10 +140,16 @@ int cache_size(Context& context) {
+             if (basalt::core::conversation_state_sizes(g, zc, ce)) late_b += (int64_t) zc.gdn;
+         }
+         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
+-        // most rows that leave them all resident (in steps of a slot's window), else the host-planned windows' rows
++        // most rows that leave them all resident (in steps of a slot's window), else at least the single-GPU
++        // device-planned MoE tail width (up to 16 rows on 8-expert models, ~48 MiB over 8 rows) so 4-slot batches can
++        // verify 4 rows/slot instead of being throttled to 2 rows/slot.
+         {
+             const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
+-            const int floor_rows = std::min(want, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyHostMaxT), 2}));
++            const int dm_floor = (batch_windows && o.peer_device < 1)
++                                     ? std::min(want, std::min((int) basalt::kernels::kVerifyDmMaxRows,
++                                                               (int) (128 / std::max<int64_t>(1, g.n_expert_used))))
++                                     : 0;
++            const int floor_rows = std::min(want, std::max({o.spec, dm_floor, std::min(o.batch, basalt::kernels::kVerifyHostMaxT), 2}));
+             const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
+             int rows = floor_rows;
+             for (int r = want; r > floor_rows; r -= basalt::kernels::kVerifySegMaxT)
+diff --git a/src/models/qwen4exp/prefill/layout.cpp b/src/models/qwen4exp/prefill/layout.cpp
+index 322e4f1..8e5ba7f 100644
+--- a/src/models/qwen4exp/prefill/layout.cpp
++++ b/src/models/qwen4exp/prefill/layout.cpp
+@@ -138,7 +138,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
+         return a.used;
+     }
+     a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 2 * ZV, ok); a.take<float>(T * ZV, ok);
+-    a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
++    a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<float>(T * ZV, ok); a.take<uint8_t>(qsa_attn_bytes(T), ok);
+     a.take<int32_t>(T * (size_t) cap, ok);
+     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
+     a.take<float>((size_t) attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
+@@ -402,7 +402,9 @@ bool Prefill::carve(size_t T, void* alloc) {
+             m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 2 * ZV, ok);
+             m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
+             m.attn_bytes = (uint64_t) T * ZV * sizeof(float);
+-            m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
++            m.attn = b.take<float>(T * ZV, ok);
++            m.attn_h_bytes = qsa_attn_bytes(T);
++            m.attn_h = (uint16_t*) b.take<uint8_t>(m.attn_h_bytes, ok);
+             m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
+             m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
+             m.attn_scratch = b.take<float>((size_t) m.attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index b72d777..1a4ab69 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -271,7 +271,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+                          basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
+                                                                m.attn_h, T, m.cs)));
+     if (!gated) {
+-        if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
++        if (!basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, nullptr,
++                                                    nullptr, T, m.attn_h, m.attn_h_bytes, m.cs) &&
++            !basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
+             for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
+                 const int64_t nb = std::min(m.attn_batch, T - t0);
+                 basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+diff --git a/src/models/qwen4exp/prefill/state.hpp b/src/models/qwen4exp/prefill/state.hpp
+index c3e4560..b0e0c05 100644
+--- a/src/models/qwen4exp/prefill/state.hpp
++++ b/src/models/qwen4exp/prefill/state.hpp
+@@ -68,6 +68,7 @@ struct Prefill::Impl {
+     uint16_t *Kb = nullptr, *Vb = nullptr, *Qfb = nullptr, *qb = nullptr;
+     bool qsa_bf16 = false;
+     uint64_t attn_bytes = 0;
++    uint64_t attn_h_bytes = 0;
+     uint16_t* attn_h = nullptr;
+     int32_t* steps_dev = nullptr;
+     std::vector<int32_t> steps_host;
+diff --git a/tests/models/qwen4exp/cli/kv_batch_test.cpp b/tests/models/qwen4exp/cli/kv_batch_test.cpp
+index 674b60b..16553c9 100644
+--- a/tests/models/qwen4exp/cli/kv_batch_test.cpp
++++ b/tests/models/qwen4exp/cli/kv_batch_test.cpp
+@@ -17,7 +17,11 @@ int main() {
+     check(!kv_has_batch_kernels("fp16", 1024), "a streamed fp16 takes turns");
+     check(kv_has_batch_kernels("k8v5", 0), "k8v5 runs shared windows");
+     check(kv_has_batch_kernels("k8v5", 1024), "a resident-budget k8v5 runs shared windows");
+-    for (const char* kv : {"q4_0", "nvfp4", "k8v4"}) check(!kv_has_batch_kernels(kv, 0), "a format without segment attention takes turns");
++    check(kv_has_batch_kernels("nvfp4", 0), "a resident nvfp4 runs shared windows");
++    check(!kv_has_batch_kernels("nvfp4", 1024), "a streamed nvfp4 takes turns");
++    check(kv_has_batch_kernels("q4_0", 0), "a resident q4_0 runs shared windows");
++    check(!kv_has_batch_kernels("q4_0", 1024), "a streamed q4_0 takes turns");
++    check(!kv_has_batch_kernels("k8v4", 0), "k8v4 without segment attention takes turns");
+     std::printf("%s\n", failures ? "FAILED" : "all passed");
+     return failures ? 1 : 0;
+ }
+diff --git a/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp b/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
+index 82b0603..dbe36db 100644
+--- a/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
+@@ -18,6 +18,8 @@
+ #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+ #include "basalt/models/qwen4exp/prefill/kernels.hpp"
++#include "basalt/models/qwen4exp/shape.hpp"
++#include "nvfp4_oracle.hpp"
+ 
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+@@ -45,7 +47,7 @@ template <typename T> T* up(const std::vector<T>& h) {
+ float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
+ uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
+ 
+-int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
++int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0, 3 nvfp4 (union)
+     if (fmt == 2) {   // mode 4 (Q4_0 KV) needs int8 tensor cores: without them the dispatcher keeps the old kernel
+         int dev = 0, major = 0;
+         ck(cudaGetDevice(&dev), "device");
+@@ -56,7 +58,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+             return 0;
+         }
+     }
+-    const k::QsaShapes s = k::qsa_real_shapes();
++    const int prev_shape = basalt::models::qwen4exp::active_shape_index_ref();
++    if (fmt == 3) basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
++    k::QsaShapes s = k::qsa_real_shapes();
++    if (fmt == 3) s.n_head = 8 * s.n_head_kv;   // Qwen4-35B-A3B (G = 8) block-union geometry
+     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
+     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
+     std::mt19937 rng(1234 + fmt);
+@@ -66,9 +71,23 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+     // pools; page table a shuffled permutation (the readers must follow it)
+     std::vector<int8_t> kq, vq;
+     std::vector<uint16_t> ks, vs, kh, vh;
+-    std::vector<uint8_t> k4, v4;   // q4_0: 8 blocks of {fp16 d, 16 code bytes} per row (kv_q4.hpp)
++    std::vector<uint8_t> k4, v4;   // q4_0 / nvfp4: 8 blocks of 18 bytes per row (kv_q4.hpp)
+     constexpr int64_t B4 = 18, ROW4 = 8 * B4;
+-    if (fmt == 2) {
++    if (fmt == 3) {
++        // realistic NVFP4 K/V blocks (matching fp16's nd*1.5 / nd distribution) via nvfp4::block_from_values
++        k4.resize(rows * ROW4); v4.resize(rows * ROW4);
++        float tmp[32];
++        for (int kv = 0; kv < 2; ++kv) {
++            auto& pool = kv == 0 ? k4 : v4;
++            const float amp = kv == 0 ? 1.5f : 1.0f;
++            for (int64_t b = 0; b < rows * 8; ++b) {
++                for (int j = 0; j < 32; ++j) tmp[j] = nd(rng) * amp;
++                k::block_q4_0 blk;
++                nvfp4::block_from_values(tmp, blk);
++                std::memcpy(pool.data() + b * B4, &blk, sizeof blk);
++            }
++        }
++    } else if (fmt == 2) {
+         std::uniform_int_distribution<int> byte(0, 255);
+         // the scales as a q4_0 pool holds them: signed (ggml's d = max / -8) and spread over two decades, so a chunk's
+         // cells mix signs and magnitudes (a positive-only bound on them overflowed FP16 on real K/V)
+@@ -129,13 +148,18 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+         std::copy(v.begin(), v.end(), sel);
+     }
+     k::QsaAttnPools pl;
+-    if (fmt == 2) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); }
++    if (fmt == 3) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); pl.kv_fp4 = true; }
++    else if (fmt == 2) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); }
+     else if (fmt == 1) { pl.k_q = up(kq); pl.v_q = up(vq); pl.k_scale = up(ks); pl.v_scale = up(vs); }
+     else { pl.k_pool = up(kh); pl.v_pool = up(vh); }
+-    // a q4_0 value: block d / 32 of the row, element j = d % 32 in the low nibble of byte j (j < 16), else the high
+-    // nibble of byte j - 16, minus 8, times the block's scale
++    // a q4_0 / nvfp4 value
+     auto q4v = [&](const std::vector<uint8_t>& pool, int64_t row, int64_t d) {
+         const uint8_t* blk = pool.data() + row * ROW4 + (d / 32) * B4;
++        if (fmt == 3) {
++            k::block_q4_0 b;
++            std::memcpy(&b, blk, sizeof b);
++            return nvfp4::value_of(b, (int) (d % 32));
++        }
+         uint16_t sc;
+         std::memcpy(&sc, blk, 2);
+         const int j = (int) (d % 32);
+@@ -147,16 +171,35 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+     const int32_t* d_steps = up(steps);
+     const float* d_q = up(q);
+     float *d_old = nullptr, *d_new = nullptr, *scratch = nullptr;
++    void* union_scratch = nullptr;
++    const uint64_t union_bytes = k::qsa_prompt_union_scratch_bytes(nq) + 512;
+     const int64_t batch = 32;
+     ck(cudaMalloc(&d_old, nq * NH * HD * 4), "malloc");
+     ck(cudaMalloc(&d_new, nq * NH * HD * 4), "malloc");
+     ck(cudaMalloc(&scratch, batch * k::qsa_decode_attn_scratch_floats(cap, s) * 4), "malloc");
++    if (fmt == 3) ck(cudaMalloc(&union_scratch, union_bytes), "malloc");
+     auto old_run = [&]() {
++        if (fmt == 3) {
++            if (!k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_old, nq, nullptr)) {
++                for (int64_t t0 = 0; t0 < nq; t0 += batch)
++                    k::qsa_decode_attn_batch(d_q + t0 * NH * HD, pl, d_ids + t0 * cap, d_steps + t0 * k::kStepCount,
++                                             cap, s, scratch, d_old + t0 * NH * HD, std::min(batch, nq - t0), nullptr);
++            }
++            return;
++        }
+         for (int64_t t0 = 0; t0 < nq; t0 += batch)
+             k::qsa_decode_attn_batch(d_q + t0 * NH * HD, pl, d_ids + t0 * cap, d_steps + t0 * k::kStepCount, cap, s,
+                                      scratch, d_old + t0 * NH * HD, std::min(batch, nq - t0), nullptr);
+     };
+     auto new_run = [&]() {
++        if (fmt == 3) {
++            if (!k::qsa_prompt_attn_union(d_q, pl, d_ids, d_steps, cap, s, d_new, nullptr, nullptr, nq, union_scratch,
++                                          union_bytes, nullptr)) {
++                std::fprintf(stderr, "qsa_prompt_attn_union refused nvfp4 pools\n");
++                std::exit(2);
++            }
++            return;
++        }
+         if (!k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr)) {
+             std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools\n");
+             std::exit(2);
+@@ -181,7 +224,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+                 const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
+                 double a = 0;
+                 for (int64_t d = 0; d < HD; ++d) {
+-                    const double kv = fmt == 2 ? q4v(k4, row, d)
++                    const double kv = (fmt == 2 || fmt == 3) ? q4v(k4, row, d)
+                                       : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64]) : h2f(kh[row * HD + d]);
+                     a += (double) q[(i * NH + h) * HD + d] * kv;
+                 }
+@@ -194,7 +237,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+                 double a = 0;
+                 for (int64_t c = 0; c < w; ++c) {
+                     const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
+-                    const double vv = fmt == 2 ? q4v(v4, row, d)
++                    const double vv = (fmt == 2 || fmt == 3) ? q4v(v4, row, d)
+                                       : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64]) : h2f(vh[row * HD + d]);
+                     a += sco[c] * vv;
+                 }
+@@ -236,13 +279,27 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+         if (at < 0 || m <= 0) continue;
+         float* d_sub = nullptr;
+         ck(cudaMalloc(&d_sub, m * NH * HD * 4), "malloc");
+-        if (!k::qsa_prompt_attn_batch(d_q + at * NH * HD, pl, d_ids + at * cap, d_steps + at * k::kStepCount, cap, s, d_sub,
+-                                      m, nullptr))
+-            std::exit(2);
++        if (fmt == 3) {
++            if (!k::qsa_prompt_attn_union(d_q + at * NH * HD, pl, d_ids + at * cap, d_steps + at * k::kStepCount, cap,
++                                          s, d_sub, nullptr, nullptr, m, union_scratch, union_bytes, nullptr))
++                std::exit(2);
++        } else {
++            if (!k::qsa_prompt_attn_batch(d_q + at * NH * HD, pl, d_ids + at * cap, d_steps + at * k::kStepCount, cap, s,
++                                          d_sub, m, nullptr))
++                std::exit(2);
++        }
+         std::vector<float> sub((size_t) (m * NH * HD));
+         ck(cudaMemcpy(sub.data(), d_sub, sub.size() * 4, cudaMemcpyDeviceToHost), "down");
+-        const bool eq = std::memcmp(sub.data(), nw.data() + at * NH * HD, sub.size() * 4) == 0;
+-        if (!eq) std::printf("  batch of %lld queries from %lld differs from the full chunk\n", (long long) m, (long long) at);
++        bool eq;
++        if (fmt == 3) {
++            double sd = 0;
++            for (size_t k = 0; k < sub.size(); ++k) sd = std::max(sd, (double) std::fabs(sub[k] - nw[at * NH * HD + k]));
++            eq = sd <= 2e-3 * scale;
++            if (!eq) std::printf("  nvfp4 union sub-batch %lld from %lld diff %.3g\n", (long long) m, (long long) at, sd);
++        } else {
++            eq = std::memcmp(sub.data(), nw.data() + at * NH * HD, sub.size() * 4) == 0;
++            if (!eq) std::printf("  batch of %lld queries from %lld differs from the full chunk\n", (long long) m, (long long) at);
++        }
+         same &= eq;
+         cudaFree(d_sub);
+     }
+@@ -268,17 +325,20 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+         gate_same = eq;
+         cudaFree((void*) d_qf); cudaFree(d_a); cudaFree(d_b);
+     }
+-    const bool ok1 = fmt <= 1 ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
+-    const bool ok2 = (fmt <= 1 ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
++    const bool ok1 = (fmt <= 1 || fmt == 3) ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
++    const bool ok2 = ((fmt <= 1 || fmt == 3) ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
+     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
+                 "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx)\n",
+-                ok1 && ok2 ? "PASS" : "FAIL", fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16", (long long) ctx, (long long) nq, err_old,
+-                err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", ms_old / reps, ms_new / reps, ms_old / ms_new);
++                ok1 && ok2 ? "PASS" : "FAIL", fmt == 3 ? "nvfp4_union" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16",
++                (long long) ctx, (long long) nq, err_old, err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO",
++                ms_old / reps, ms_new / reps, ms_old / ms_new);
+     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
+     cudaFree(scratch);
++    cudaFree(union_scratch);
+     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
+     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
+     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
++    basalt::models::qwen4exp::active_shape_index_ref() = prev_shape;
+     return ok1 && ok2 ? 0 : 1;
+ }
+ }  // namespace
+@@ -296,6 +356,9 @@ int main(int argc, char** argv) {
+     fails += run(1, ctx, nq, reps);
+     fails += run(0, ctx, nq, reps);   // FP16 KV
+     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
++    fails += run(3, ctx, nq, reps);   // NVFP4 KV (block-union + split-D)
++    fails += run(3, 1500, std::min<int64_t>(nq, 1500), reps);
++    fails += run(3, 2100, std::min<int64_t>(nq, 256), reps);
+     fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
+     fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
+     fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
+diff --git a/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp b/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
+index 6a370c4..f6ac5be 100644
+--- a/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
+@@ -5,6 +5,7 @@
+ // INT8 and FP16 pools; then a microbench line per kernel (one segment call vs one call per segment).
+ //   qsa_seg_parity [iters]
+ #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
++#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+@@ -58,11 +59,13 @@ const int NKV = (int) S_.n_head_kv, HD = (int) S_.head_dim, NH = (int) S_.n_head
+           ID = (int) S_.idx_dim, P = (int) S_.page_size, TS = (int) (S_.idx_block - 1) * ID;
+ const int PAGES = MAX_CELLS / P, MAXB = MAX_CELLS / 4 + 2;
+ const size_t ROWS = (size_t) PAGES * NKV * P;
++const size_t Q4_ROW = (size_t) k::kv_q4_bytes_per_head(HD);
+ 
+ // one slot's state of one layer
+ struct Slot {
+     int8_t *kq, *vq, *hkq, *hvq;
+     uint16_t *ks, *vs, *hks, *hvs, *kp, *vp;
++    uint8_t *kq4, *vq4;
+     int32_t* table;
+     float *tail, *dead, *pooled, *snap;
+     int32_t* bpos;
+@@ -76,6 +79,7 @@ Slot make_slot(std::mt19937& rng) {
+     x.ks = dalloc<uint16_t>(ROWS * HD / 64); x.vs = dalloc<uint16_t>(ROWS * HD / 64);
+     x.hks = dalloc<uint16_t>(ROWS * HD / 64); x.hvs = dalloc<uint16_t>(ROWS * HD / 64);
+     x.kp = dalloc<uint16_t>(ROWS * HD); x.vp = dalloc<uint16_t>(ROWS * HD);
++    x.kq4 = dalloc<uint8_t>(ROWS * Q4_ROW); x.vq4 = dalloc<uint8_t>(ROWS * Q4_ROW);
+     x.table = dalloc<int32_t>(PAGES);
+     x.tail = dalloc<float>(TS); x.dead = dalloc<float>(ID); x.pooled = dalloc<float>((size_t) MAXB * ID);
+     x.snap = dalloc<float>(TS); x.bpos = dalloc<int32_t>(1);
+@@ -89,6 +93,16 @@ Slot make_slot(std::mt19937& rng) {
+         up(which ? x.vs : x.ks, sc);
+         up(which ? x.vp : x.kp, hp);
+     }
++    std::vector<uint8_t> q4b(ROWS * Q4_ROW);
++    for (int which = 0; which < 2; ++which) {
++        for (size_t i = 0; i < q4b.size(); ++i) q4b[i] = (uint8_t) (rng() & 0xffu);
++        // keep E4M3 scale bytes non-NaN (avoid 0x7f / 0xff)
++        for (size_t r = 0; r < ROWS * (HD / 32); ++r) {
++            uint8_t* p = q4b.data() + r * 18;
++            p[0] &= 0x77u; p[1] &= 0x77u;
++        }
++        up(which ? x.vq4 : x.kq4, q4b);
++    }
+     std::vector<int32_t> tb(PAGES);
+     std::iota(tb.begin(), tb.end(), 0);
+     std::shuffle(tb.begin(), tb.end(), rng);
+@@ -112,6 +126,7 @@ Slot clone(const Slot& a) {
+     cp(b.kq, a.kq, ROWS * HD); cp(b.vq, a.vq, ROWS * HD); cp(b.hkq, a.hkq, ROWS * HD); cp(b.hvq, a.hvq, ROWS * HD);
+     cp(b.ks, a.ks, ROWS * HD / 64); cp(b.vs, a.vs, ROWS * HD / 64); cp(b.hks, a.hks, ROWS * HD / 64);
+     cp(b.hvs, a.hvs, ROWS * HD / 64); cp(b.kp, a.kp, ROWS * HD); cp(b.vp, a.vp, ROWS * HD);
++    cp(b.kq4, a.kq4, ROWS * Q4_ROW); cp(b.vq4, a.vq4, ROWS * Q4_ROW);
+     cp(b.table, a.table, PAGES); cp(b.tail, a.tail, TS); cp(b.dead, a.dead, ID); cp(b.pooled, a.pooled, (size_t) MAXB * ID);
+     cp(b.snap, a.snap, TS); cp(b.bpos, a.bpos, 1);
+     return b;
+@@ -121,17 +136,23 @@ k::KvHostPools host_of(const Slot& x) {
+     h.k_q = x.hkq; h.v_q = x.hvq; h.k_scale = x.hks; h.v_scale = x.hvs;
+     return h;
+ }
+-k::QsaSegSlot seg_slot(const Slot& x) {
++k::QsaSegSlot seg_slot(const Slot& x, bool nvfp4 = false) {
+     k::QsaSegSlot t;
+-    t.k_pool = x.kp; t.v_pool = x.vp; t.k_q = x.kq; t.v_q = x.vq; t.k_scale = x.ks; t.v_scale = x.vs;
+-    t.page_table = x.table; t.host = host_of(x); t.tail = x.tail; t.dead = x.dead; t.pooled = x.pooled; t.pooled_stride = (int32_t) ID;
++    if (nvfp4) {
++        t.k_q4 = x.kq4; t.v_q4 = x.vq4; t.kv_fp4 = true;
++    } else {
++        t.k_pool = x.kp; t.v_pool = x.vp; t.k_q = x.kq; t.v_q = x.vq; t.k_scale = x.ks; t.v_scale = x.vs;
++        t.host = host_of(x);
++    }
++    t.page_table = x.table; t.tail = x.tail; t.dead = x.dead; t.pooled = x.pooled; t.pooled_stride = (int32_t) ID;
+     t.tail_snap = x.snap; t.block_pos = x.bpos; t.max_cells = MAX_CELLS;
+     return t;
+ }
+-k::QsaAttnPools pools_of(const Slot& x, bool int8) {
++k::QsaAttnPools pools_of(const Slot& x, int mode) {
+     k::QsaAttnPools a;
+     a.page_table = x.table;
+-    if (int8) { a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; }
++    if (mode == 2) { a.k_q4 = x.kq4; a.v_q4 = x.vq4; a.kv_fp4 = true; }
++    else if (mode == 1) { a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; }
+     else { a.k_pool = x.kp; a.v_pool = x.vp; }
+     return a;
+ }
+@@ -159,12 +180,14 @@ int main(int argc, char** argv) {
+     std::vector<Slot> A[NL], B[NL];
+     for (int l = 0; l < NL; ++l)
+         for (int i = 0; i < NSLOT; ++i) { A[l].push_back(make_slot(rng)); B[l].push_back(clone(A[l].back())); }
+-    std::vector<k::QsaSegSlot*> d_slots(NL);
++    std::vector<k::QsaSegSlot*> d_slots(NL), d_slots_fp4(NL);
+     for (int l = 0; l < NL; ++l) {
+-        std::vector<k::QsaSegSlot> h;
+-        for (const Slot& x : B[l]) h.push_back(seg_slot(x));
++        std::vector<k::QsaSegSlot> h, h4;
++        for (const Slot& x : B[l]) { h.push_back(seg_slot(x, false)); h4.push_back(seg_slot(x, true)); }
+         d_slots[l] = dalloc<k::QsaSegSlot>(NSLOT);
+         up(d_slots[l], h);
++        d_slots_fp4[l] = dalloc<k::QsaSegSlot>(NSLOT);
++        up(d_slots_fp4[l], h4);
+     }
+     k::QsaSeg *d_rows = dalloc<k::QsaSeg>(MAXROWS), *d_segs = dalloc<k::QsaSeg>(NSLOT);
+ 
+@@ -245,42 +268,53 @@ int main(int argc, char** argv) {
+         return b;
+     };
+     // the solo chain for segment j of layer l (the kernels the verify window runs on one sequence's rows)
+-    auto solo_kv = [&](const Window& w, int j, int l, bool int8) {
++    auto solo_kv = [&](const Window& w, int j, int l, int mode) {
+         Slot& x = A[l][w.slot[j]];
+-        if (!int8) return;
++        if (mode == 0) return;
+         k::QsaDecKvPost a = kv_args(O[0], true, w.first[j]);
+-        a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = x.table; a.host = host_of(x);
++        if (mode == 2) { a.k_q4 = x.kq4; a.v_q4 = x.vq4; a.kv_fp4 = true; }
++        else { a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.host = host_of(x); }
++        a.page_table = x.table;
+         a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.pooled_stride = (int) ID; a.block_pos = x.bpos; a.tail_snap = x.snap;
+         k::qsa_dec_kv_post(a, w.len[j], S_, sc, cs);
+     };
+-    auto solo_rest = [&](const Window& w, int j, int l, bool int8) {
++    auto solo_rest = [&](const Window& w, int j, int l, int mode) {
+         Slot& x = A[l][w.slot[j]];
+         const int f = w.first[j], n = w.len[j];
+-        k::qsa_dec_q_post(q_args(O[0], f), n, S_, sc, cs);
++        auto qa = q_args(O[0], f);
++        qa.rot = (mode == 2);
++        k::qsa_dec_q_post(qa, n, S_, sc, cs);
+         k::qsa_block_scores(x.pooled, (int64_t) ID, x.dead, O[0].qidx + (size_t) f * IQ * ID, steps + f * k::kStepCount, n, MAXB, S_,
+                             O[0].scores + (size_t) f * MAXB, cs);
+         k::qsa_block_topk(O[0].scores + (size_t) f * MAXB, steps + f * k::kStepCount, n, MAXB, cap, S_,
+                           O[0].ids + (size_t) f * cap, cs);
+-        k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, pools_of(x, int8), O[0].ids + (size_t) f * cap,
++        k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, pools_of(x, mode), O[0].ids + (size_t) f * cap,
+                         steps + f * k::kStepCount, cap, S_, O[0].scratch + sf * f, O[0].attn + (size_t) f * NH * HD, n, cs,
+-                        qfull + (size_t) f * NH * 2 * HD, O[0].gated + (size_t) f * NH * HD, O[0].xq + f * q8row);
++                        mode == 2 ? nullptr : qfull + (size_t) f * NH * 2 * HD,
++                        mode == 2 ? nullptr : O[0].gated + (size_t) f * NH * HD,
++                        mode == 2 ? nullptr : O[0].xq + f * q8row);
+     };
+-    auto seg_table = [&](const Window& w, int l) {
++    auto seg_table = [&](const Window& w, int l, bool nvfp4 = false) {
+         k::QsaSegTable t;
+-        t.slots = d_slots[l]; t.rows = d_rows; t.segs = d_segs; t.n_rows = w.R; t.n_seg = std::min(w.R, NSLOT);   // as many entries as rows, the unused ones skipped
++        t.slots = nvfp4 ? d_slots_fp4[l] : d_slots[l]; t.rows = d_rows; t.segs = d_segs; t.n_rows = w.R; t.n_seg = std::min(w.R, NSLOT);
+         return t;
+     };
+-    auto seg_kv = [&](const Window& w, int l, bool int8) {
+-        if (!int8) return;
+-        k::qsa_dec_kv_post_seg(kv_args(O[1], true, 0), seg_table(w, l), w.R, S_, sc, int8, cs);
++    auto seg_kv = [&](const Window& w, int l, int mode) {
++        if (mode == 0) return;
++        k::qsa_dec_kv_post_seg(kv_args(O[1], true, 0), seg_table(w, l, mode == 2), w.R, S_, sc, mode == 1, cs);
+     };
+-    auto seg_rest = [&](const Window& w, int l, bool int8) {
+-        const k::QsaSegTable t = seg_table(w, l);
+-        k::qsa_dec_q_post(q_args(O[1], 0), w.R, S_, sc, cs);
++    auto seg_rest = [&](const Window& w, int l, int mode) {
++        const k::QsaSegTable t = seg_table(w, l, mode == 2);
++        auto qa = q_args(O[1], 0);
++        qa.rot = (mode == 2);
++        k::qsa_dec_q_post(qa, w.R, S_, sc, cs);
+         k::qsa_block_scores_seg(t, O[1].qidx, steps, w.R, MAXB, S_, O[1].scores, cs);
+         k::qsa_block_topk(O[1].scores, steps, w.R, MAXB, cap, S_, O[1].ids, cs);
+-        k::qsa_dec_attn_seg(O[1].qcur, t, int8, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs, qfull,
+-                            O[1].gated, O[1].xq);
++        if (mode == 2)
++            k::qsa_dec_attn_seg_q4(O[1].qcur, t, true, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs);
++        else
++            k::qsa_dec_attn_seg(O[1].qcur, t, mode == 1, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs, qfull,
++                                O[1].gated, O[1].xq);
+     };
+     auto commit_solo = [&](const Window& w, int j) {
+         for (int l = 0; l < NL; ++l) {
+@@ -323,11 +357,13 @@ int main(int argc, char** argv) {
+                 cmp("host v codes", bad(a.hvq, b.hvq, ROWS * HD), tot);
+                 cmp("host k scales", bad(a.hks, b.hks, ROWS * HD / 64), tot);
+                 cmp("host v scales", bad(a.hvs, b.hvs, ROWS * HD / 64), tot);
++                cmp("nvfp4 k blocks", bad(a.kq4, b.kq4, ROWS * Q4_ROW), tot);
++                cmp("nvfp4 v blocks", bad(a.vq4, b.vq4, ROWS * Q4_ROW), tot);
+             }
+     };
+ 
+     // ---- parity: windows of random segments
+-    auto parity = [&](const char* label, int nseg, const std::vector<int>& start, int windows, bool int8,
++    auto parity = [&](const char* label, int nseg, const std::vector<int>& start, int windows, int mode,
+                       int max_rows) {
+         size_t tot = 0;
+         std::vector<int> pos0(NSLOT, 0);
+@@ -353,9 +389,9 @@ int main(int argc, char** argv) {
+             for (int l = 0; l < NL; ++l) {
+                 for (Out& o : O) { cpy(o.kcur, kcur0, (size_t) R * NKV * HD); cpy(o.qidx, qidx0, (size_t) R * IQ * ID); }
+                 // the indexer appends of a layer-0 window are the commit's to redo: the snapshot keeps the pre-window tail
+-                for (int j = 0; j < w.S; ++j) { solo_kv(w, j, l, int8); solo_rest(w, j, l, int8); }
+-                seg_kv(w, l, int8);
+-                seg_rest(w, l, int8);
++                for (int j = 0; j < w.S; ++j) { solo_kv(w, j, l, mode); solo_rest(w, j, l, mode); }
++                seg_kv(w, l, mode);
++                seg_rest(w, l, mode);
+                 ck(cudaStreamSynchronize(cs), "sync");
+                 size_t d = 0;
+                 cmp("kcur", bad(O[0].kcur, O[1].kcur, (size_t) R * NKV * HD), d);
+@@ -364,12 +400,14 @@ int main(int argc, char** argv) {
+                 cmp("scores", bad(O[0].scores, O[1].scores, (size_t) R * MAXB), d);
+                 cmp("ids", bad(O[0].ids, O[1].ids, (size_t) R * cap), d);
+                 cmp("attn", bad(O[0].attn, O[1].attn, (size_t) R * NH * HD), d);
+-                cmp("gated", bad(O[0].gated, O[1].gated, (size_t) R * NH * HD), d);
+-                cmp("q8_1 rows", bad(O[0].xq, O[1].xq, (size_t) R * q8row), d);
++                if (mode != 2) {
++                    cmp("gated", bad(O[0].gated, O[1].gated, (size_t) R * NH * HD), d);
++                    cmp("q8_1 rows", bad(O[0].xq, O[1].xq, (size_t) R * q8row), d);
++                }
+                 if (d) std::printf("  window %d layer %d (S %d, R %d)\n", wi, l, w.S, R);
+                 tot += d;
+             }
+-            if (int8) {
++            if (mode != 0) {
+                 // commit the window's kept rows on a restored tail, then advance
+                 for (int j = 0; j < w.S; ++j) commit_solo(w, j);
+                 commit_seg(w);
+@@ -383,10 +421,11 @@ int main(int argc, char** argv) {
+         }
+         cmp_state(tot, true);
+         if (tot) ++g_fail;
+-        std::printf("%-30s S %d %s, %d windows, %d rows: %s\n", label, nseg, int8 ? "int8" : "fp16", windows, rows_total,
++        const char* mname = mode == 2 ? "nvfp4" : (mode == 1 ? "int8" : "fp16");
++        std::printf("%-30s S %d %s, %d windows, %d rows: %s\n", label, nseg, mname, windows, rows_total,
+                     tot ? "FAIL" : "bitwise");
+     };
+-    for (int mode = 1; mode >= 0; --mode) {
++    for (int mode = 2; mode >= 0; --mode) {
+         parity("one sequence", 1, {1700}, 24, mode, 8);
+         parity("two, one at cell 0", 2, {0, 3000}, 24, mode, 12);
+         parity("five, around the width", 5, {5, 2040, 2049, 2300, 5000}, 24, mode, 14);
+@@ -418,8 +457,8 @@ int main(int argc, char** argv) {
+             cudaEventElapsedTime(&ms, e0, e1);
+             return 1e3 * ms / iters;
+         };
+-        const double kv_s = time([&] { for (int j = 0; j < nseg; ++j) solo_kv(w, j, 0, true); });
+-        const double kv_g = time([&] { seg_kv(w, 0, true); });
++        const double kv_s = time([&] { for (int j = 0; j < nseg; ++j) solo_kv(w, j, 0, 1); });
++        const double kv_g = time([&] { seg_kv(w, 0, 1); });
+         const double sc_s = time([&] {
+             for (int j = 0; j < nseg; ++j)
+                 k::qsa_block_scores(A[0][j].pooled, (int64_t) ID, A[0][j].dead, O[0].qidx + (size_t) w.first[j] * IQ * ID,
+@@ -429,7 +468,7 @@ int main(int argc, char** argv) {
+         const double at_s = time([&] {
+             for (int j = 0; j < nseg; ++j) {
+                 const int f = w.first[j];
+-                k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, pools_of(A[0][j], true), O[0].ids + (size_t) f * cap,
++                k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, pools_of(A[0][j], 1), O[0].ids + (size_t) f * cap,
+                                 steps + f * k::kStepCount, cap, S_, O[0].scratch + sf * f, O[0].attn + (size_t) f * NH * HD,
+                                 w.len[j], cs, qfull + (size_t) f * NH * 2 * HD, O[0].gated + (size_t) f * NH * HD,
+                                 O[0].xq + f * q8row);
+-- 
+2.55.0
+
