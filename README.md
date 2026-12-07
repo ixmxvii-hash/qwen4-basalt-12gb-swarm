@@ -37,6 +37,25 @@ Measured directly from Basalt server telemetry while an external orchestrator dr
 
 - **Elastic KV + RAM/NVMe tiering fired cleanly in production:** idle 47K–87K subagents parked from VRAM to RAM in `122–345 ms` (`566–837 MiB`), a 23K checkpoint restored in `22.1 ms`, and `1.2 GiB` spilled cleanly to NVMe with zero warnings and `4.8 GiB` host RAM still available at completion.
 
+### 3. Real-World A/B: Solo All-4 (`1×215K`) vs. 4-Way Swarm *(Same Config, Same 4 Coding Projects)*
+
+To answer *"why tune 4 concurrent slots on one 12 GB GPU instead of running 1 agent sequentially?"*, we ran the exact same 4-module coding suite (**MiniKV + Rate Limiter + MiniQuery + Unified Diff Patcher**) twice against the identical live `s28` server: once in a single sequential session (`Solo All-4`), and once split across 4 parallel isolated subagents (`4-Way Swarm`).
+
+| Metric | Solo All-4 *(1 long session)* | 4-Way Swarm *(4 isolated slots)* |
+|---|---:|---:|
+| **Total wall clock** | **13m 11s** *(2m 50s faster total)* | `16m 02s` *(1st module done in **5m 22s**!)* |
+| **Peak context** | **`215,081` tok** *(single slot)* | `317.0K` combined (`119K + 87K + 64K + 47K`) |
+| **Model turns / tokens generated** | `43` turns / `180,877 tok` | **`82` turns / `197,924 tok`** *(deeper verification)* |
+| **Warm cache hit** | **99.80%** *(5.63M / 5.64M tok)* | **99.07%** *(5.29M / 5.34M tok)* |
+| **Median warm TTFT** | **0.20 s** *(even up to 215K!)* | **0.30 s** |
+| **Decode speed** | **204.5 tok/s** med · **328.4** peak | **236–241 tok/s** 4-way agg · **297.1** solo tail |
+| **Max PCIe stalls** | **0.0%** | **0.0%** |
+| **Real bugs shipped (post-audit)** | `5` real bugs *(+ 2 convention diffs)* | **`3` real bugs** *(**40% fewer bugs**)* |
+
+**Takeaway:**
+- **Hardware throughput vs. context fatigue:** On a single memory-bandwidth-bound RTX 5070, Solo finished 2m 50s sooner overall because single-slot MoE decode gets full bandwidth and generated fewer verification tokens — but stuffing all 4 subsystems into a single `215K` window introduced context fatigue (`5` real bugs: transaction over-eviction, `capacity=nan`, Python `False == 0` query leak, spurious trailing newline in patcher).
+- **Isolated 4-way swarm wins on code quality & time-to-first-deliverable:** Each subagent kept a fresh reasoning budget, wrote deeper self-tests (e.g., the swarm patcher ran 400 randomized GNU `diff`/`patch` cross-checks on its own), delivered the first module **2.5× sooner (`5m 22s`)**, and cut real bugs by **40% (`3` vs `5`)** — while the exact same config handled both the `215K` solo run and the `317K` 4-way swarm seamlessly.
+
 ---
 
 ## The 4 Non-Obvious Discoveries
