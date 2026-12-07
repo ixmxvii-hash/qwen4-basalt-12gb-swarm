@@ -1,0 +1,39 @@
+{
+  "version": 2,
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8095,
+    "lazy": true,
+    "request-lines": true
+  },
+  "models": [
+    {
+      "model": "/path/to/Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "Qwen 4",
+      "max-context": 262144,
+      "kv": "nvfp4",
+      "max-running": 4,
+      "drafter": "dflash2",
+      "resident-experts": true,
+      "resident-budget-gib": 12.5,
+      "vram-reserve-mib": 400,
+      "ram-reserve-mib": 1024,
+      "checkpoint-pool-mib": 1024,
+      "conversation-cache-mib": 6144,
+      "conversation-cache-slots": 8,
+      "conversation-cache-min-free-mib": 1536,
+      "conversation-cache-eviction": "value",
+      "conversation-cache-disk-mib": 32768,
+      "conversation-cache-dir": "/path/to/conv-cache",
+      "prefill-cpu-share": 0.3,
+      "pool-workers": 8,
+      "adapt-swaps": 48,
+      "suffix-draft": 0,
+      "relaxed-drafting": 0.5,
+      "expert-profile-save": "/path/to/qwen4.prof",
+      "fit-max-tokens": true,
+      "vision": "dynamic",
+      "decode-timing": true
+    }
+  ]
+}
