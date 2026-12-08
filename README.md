@@ -1,8 +1,8 @@
-# Qwen4-35B-A3B 4×256K Multi-Agent Swarm on a Single 12 GB RTX 5070
+# Qwen4-35B-A3B 4×256K / 2×512K Multi-Agent Swarm on a Single 12 GB RTX 5070
 
-Tuned **[Basalt v0.7.1](https://github.com/jesdga95/basalt)** configurations, benchmark harness, and full 49-run experiment ledger for running **4 concurrent coding subagents (up to 256K context each)** on a single **12 GB consumer GPU** (RTX 5070 + 32 GB DDR5 RAM + NVMe SSD) with **zero KV cache thrashing** and **0.0% PCIe stalls**.
+Tuned **[Basalt v0.7.1](https://github.com/jesdga95/basalt)** configurations, custom Blackwell CUDA kernels (`patches/basalt-v0.7.1-nvfp4-swarm-kernels.patch`), benchmark harness, and full 59-run experiment ledger for running **4×256K or 2×512K coding agents** on a single **12 GB consumer GPU** (RTX 5070 + 32 GB DDR5 RAM + NVMe SSD) at **11.6–13.5K tok/s NVFP4 prefill**, **up to 357 tok/s decode**, **zero KV cache thrashing**, and **0.0% PCIe stalls**.
 
-![Qwen4-35B-A3B 4x256K Swarm on RTX 5070 12GB Results Card](assets/results-card.png)
+![Qwen4-35B-A3B Patched NVFP4 Swarm on RTX 5070 12GB Results Card](assets/results-card.png)
 
 ---
 
@@ -91,6 +91,21 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 ninja -C build basalt qsa_seg_parity qsa_prompt_attn_parity qwen4exp_kv_batch_test prefill_layout_test
 ```
 
+### 5. Long-Uptime Production Validation (`4×256K` + `2×512K` Patched `k02`, ~15 Hours Total)
+
+Measured directly from continuous production coding-agent workloads on the patched `nvfp4-swarm-kernels` binary:
+
+| Live Production Run | Uptime | Turns | Prompt Tokens (Cached) | Output Generated | Peak Ctx | Median / Peak Decode | Median TTFT | Crashes / OOMs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`4×256K` (`c=3584`)** | 6h 53m | `962` | `99.8M` (**`96.7%`**) | `1.31M tok` | `248,904` | `187.2` / **`357.5 tok/s`** | `0.40 s` | **`0`** |
+| **`2×512K` (`c=2048`)** | 7h 50m | `560` | `70.9M` (**`97.5%`**) | `863K tok` | **`309,343`** | **`194.4`** / `352.2 tok/s` | **`0.30 s`** | **`0`** |
+
+- **Why `2×512K` works so cleanly on 12 GB (`configs/longctx-2x512k-nvfp4.json`):** Qwen4-35B-A3B has native `1,048,576` context (no YaRN needed), and `2 × 512K` uses the exact same `1,048,576` total cell ceiling as `4 × 256K` while freeing 2 slots of fixed delta-net state (`+94` extra resident VRAM experts: `3,988 → 4,082` slots, `910,848` elastic VRAM KV cells). Overnight coding jobs climbed past `309K` context with zero compaction crashes while holding `194.4 tok/s` median and `0.30 s` TTFT.
+- **Linux 32 GB host tuning for multi-day uptime:**
+  - Use **`conversation-cache-mib: 2048`** (letting the `32 GiB` NVMe disk cache hold older parked threads, which survive restarts).
+  - Use **`idle-unload: 1800`** instead of `idle-sleep` on 32 GB RAM hosts (`idle-sleep` refuses to suspend unless GPU state fits in free RAM with `8 GiB` to spare; `idle-unload` frees all `11.3 GiB` VRAM + `23 GiB` RAM after 30 min idle and auto-reloads in `~9 s` on the next request while keeping the `32 GiB` NVMe cache warm).
+  - Set **`vm.swappiness=10`** (`sudo sysctl -w vm.swappiness=10`) so Linux evicts `.basalt` disk page cache before pushing Basalt's parked RAM caches to swap.
+
 ---
 
 ## The 4 Non-Obvious Discoveries
@@ -130,11 +145,12 @@ Sweeping `resident-budget-gib` revealed a sharp sweet spot:
 
 ## Included Configurations
 
-| Config File | Use Case | KV | Slots | Exactness | Cold Prefill | 4×216K Swarm |
+| Config File | Use Case | KV | Slots × Ctx | Exactness | Cold Prefill | Notes |
 |---|---|---|---:|---|---:|---|
-| [`configs/swarm-4x256k-nvfp4.json`](configs/swarm-4x256k-nvfp4.json) | **Daily driver (recommended)** | `nvfp4` | 4 | Exact greedy/JSON; `relaxed-drafting: 0.5` *(lossy on sampling)* | `~6.7K` stock / **`~12.1K` patched** | **Yes (`0.41 s` TTFT, `147–160 tok/s`)** |
-| [`configs/swarm-4x256k-nvfp4-lossless.json`](configs/swarm-4x256k-nvfp4-lossless.json) | **100% lossless swarm** | `nvfp4` | 4 | **100% bit-exact** | `~6.7K` stock / **`~12.1K` patched** | **Yes** |
-| [`configs/fast-prefill-2x256k-int8.json`](configs/fast-prefill-2x256k-int8.json) | **1–2 streams / max cold prefill** | `int8` | 2 | **100% bit-exact** | **`~11.5–12.2K tok/s`** | 2×256K *(4×216K exceeds 32 GB RAM)* |
+| [`configs/longctx-2x512k-nvfp4.json`](configs/longctx-2x512k-nvfp4.json) | **2-agent deep-context daily driver (recommended)** | `nvfp4` | **2 × 512K** | Exact greedy/JSON; `relaxed-drafting: 0.5` *(opt-in lossy)* | `~6.7K` stock / **`~12.1K` patched** | `4,082` VRAM experts, `911K` elastic KV, `idle-unload: 1800`, `c=2048` |
+| [`configs/swarm-4x256k-nvfp4.json`](configs/swarm-4x256k-nvfp4.json) | **4-agent parallel swarm** | `nvfp4` | **4 × 256K** | Exact greedy/JSON; `relaxed-drafting: 0.5` *(opt-in lossy)* | `~6.7K` stock / **`~12.1K` patched** | `4×216K` (`867K`) in `~80 s` patched, `0.41 s` TTFT |
+| [`configs/swarm-4x256k-nvfp4-lossless.json`](configs/swarm-4x256k-nvfp4-lossless.json) | **100% lossless 4-agent swarm** | `nvfp4` | **4 × 256K** | **100% bit-exact** | `~6.7K` stock / **`~12.1K` patched** | Strict lossless drafting |
+| [`configs/fast-prefill-2x256k-int8.json`](configs/fast-prefill-2x256k-int8.json) | **Stock binary fast cold prefill** | `int8` | **2 × 256K** | **100% bit-exact** | **`~11.5–12.2K tok/s`** | Only needed if staying on unpatched stock v0.7.1 |
 
 > **Compatibility:** All configs work with **any** `Qwen4-35B-A3B` NVFP4 Basalt v0.7+ pack (both the official [`jesdga/Qwen4-35B-A3B-Basalt`](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) and abliterated packs such as [`SC117/Qwen4-35B-A3B-abliterated-Basalt`](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-Basalt)).
 
@@ -187,4 +203,4 @@ Full A/B tables, rejected levers (e.g., why `--kv-resident`, `--ple-io ram`, `--
 
 - [`docs/PLAN.md`](docs/PLAN.md) — full experiment ledger (v0.7.0 solo, v0.7.1 deep hill-climb, Thinking-High quality gates, and Batches S1–S8 swarm runs)
 - [`docs/THEORY.md`](docs/THEORY.md) — memory budget & bandwidth ceiling arithmetic
-- [`docs/swarm_ledger.jsonl`](docs/swarm_ledger.jsonl) — raw 49-run JSONL output from `bench_swarm.py`
+- [`docs/swarm_ledger.jsonl`](docs/swarm_ledger.jsonl) — raw 59-run JSONL output from `bench_swarm.py`
