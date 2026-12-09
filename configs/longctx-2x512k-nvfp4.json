@@ -29,7 +29,6 @@
       "pool-workers": 8,
       "adapt-swaps": 48,
       "suffix-draft": 0,
-      "relaxed-drafting": 0.5,
       "expert-profile-save": "/path/to/qwen4.prof",
       "fit-max-tokens": true,
       "idle-unload": 1800,

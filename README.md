@@ -1,12 +1,36 @@
-# Qwen4-35B-A3B 4×256K / 2×512K Multi-Agent Swarm on a Single 12 GB RTX 5070
+# Qwen4-35B-A3B 2×512K / 4×256K Multi-Agent Server on a Single 12 GB RTX 5070
 
-Tuned **[Basalt v0.7.1](https://github.com/jesdga95/basalt)** configurations, custom Blackwell CUDA kernels (`patches/basalt-v0.7.1-nvfp4-swarm-kernels.patch`), benchmark harness, and full 59-run experiment ledger for running **4×256K or 2×512K coding agents** on a single **12 GB consumer GPU** (RTX 5070 + 32 GB DDR5 RAM + NVMe SSD) at **11.6–13.5K tok/s NVFP4 prefill**, **up to 357 tok/s decode**, **zero KV cache thrashing**, and **0.0% PCIe stalls**.
+Tuned **stock [Basalt v0.7.2](https://github.com/jesdga95/basalt)** configurations (no custom CUDA fork needed anymore!), benchmark harness, and full experiment ledger for running **2×512K or 4×256K coding agents** on a single **12 GB consumer GPU** (RTX 5070 + 32 GB DDR5 RAM + NVMe SSD) at **13.0K tok/s cold 128K NVFP4 prefill**, **216.5 tok/s at 128K context**, **280.6 tok/s 2-way concurrent decode**, **177.9 tok/s live at 418K context**, **100% lossless DFlash 2**, and **0.0% PCIe stalls** — verified across **415.2M real production agent tokens** in 55 hours (`97.2%` cache reuse, `0` OOMs).
 
-![Qwen4-35B-A3B Patched NVFP4 Swarm on RTX 5070 12GB Results Card](assets/results-card.png)
+![Qwen4-35B-A3B Basalt v0.7.2 on RTX 5070 12GB Results Card](assets/results-card.png)
 
 ---
 
-## Headline Results
+## What's New in Basalt v0.7.2 (Stock Beats Our Custom v0.7.1 CUDA Fork)
+
+Stock **Basalt v0.7.2** upstreamed and surpassed all three of our custom `v0.7.1` Blackwell CUDA patches (`patches/basalt-v0.7.1-nvfp4-swarm-kernels.patch` is kept archived for `v0.7.1` reference only):
+- **Fused NVFP4 Tensor-Core Prompt Attention (`KV3_NVFP4`):** decodes raw NVFP4 rows directly into `mma16816` fragments via Blackwell `e2m1x8_f16x2` with register-fused `fwht256_regs` prologue/epilogue and fused sigmoid gate — keeping **cold 128K prefill flat at `12,978 tok/s`** (`9.9 s` for 128K tokens, **`+32.7%`** over our custom `v0.7.1` kernel!).
+- **Chunked Concurrent Prefill (`#1397`) + RAM-Expert Decode (`#1248`):** slot 1 keeps streaming at `~74 tok/s` while slot 2 prefills 39K tokens instead of stalling, pushing **2-way 40K pure aggregate to `280.6 tok/s` (`+35.0%`)** with **`0.0%` PCIe expert spills**.
+- **Higher VRAM Residency & Lossless DFlash 2:** fits **`9.2 GiB` on GPU** (up from `8.9 GiB`, `+2–3%` higher expert cache hit rate), **`935K` elastic NVFP4 KV ceiling** across 2 slots, non-blocking disk conversation caching, and **Leviathan exact rejection sampling** on DFlash 2 (100% lossless with no `relaxed-drafting` needed).
+
+### Controlled 3-Arm A/B (`2×512K`, 100% Lossless NVFP4, `docs/v072_ab_ledger.jsonl`)
+
+| Metric (RTX 5070 12 GB, `2×512K` lossless) | Patched `v0.7.1 k02` + `dflash2` | **Stock `v0.7.2` + `dflash2`** | Stock `v0.7.2` + `mtp` *(2026-12-07)* | `v0.7.2` vs Patched `v0.7.1` |
+|---|---:|---:|---:|---:|
+| **Cold 40K NVFP4 Prefill** | `11,549 tok/s` | **`12,908 tok/s`** | `12,705 tok/s` | **`+11.8%`** |
+| **Cold 128K NVFP4 Prefill** | `9,777 tok/s` | **`12,978 tok/s`** *(9.9 s)* | `12,814 tok/s` | **`+32.7%`** |
+| **2-Way 40K Concurrent (pure / eff)** | `207.8` / `94.2 tok/s` | **`280.6` / `100.3 tok/s`** | `244.4` / `90.9 tok/s` | **`+35.0%` pure** |
+| **2-Way Slots (`s1` / `s2`, PCIe)** | `68.8` / `139.0` (`3.9%` PCIe) | **`104.0` / `176.6` (`0.0%` PCIe)** | `99.3` / `145.1` | **`+51%` slot 1** |
+| **128K Long-Ctx Decode** | `206.9 tok/s` (`71.8%` acc) | **`216.5 tok/s`** (`78.9%` acc) | `197.6 tok/s` (`66.8%`) | **`+4.6%`** |
+| **Prose Decode (`T=1.0`)** | `192.6 tok/s` (`63.4%` acc) | **`222.0 tok/s`** (`64.8%` acc) | `212.9 tok/s` (`57.1%`) | **`+15.3%`** |
+| **Coding Decode (`T=1.0`)** | `237.9 tok/s` (`88.1` win/s) | `228.9 tok/s` (**`99.5` win/s**) | `228.9 tok/s` (`62.4%`) | **`+13.0%` / step** |
+| **Struct JSON (`T=0.0`, greedy)** | `370.5 tok/s` (`71.3` win/s) | `367.0 tok/s` (**`73.4` win/s**) | `356.7 tok/s` (`82.5%`) | **`+3.0%` / step** |
+
+> **Drafter A/B Note:** Across controlled tests on both `v0.7.1` and `v0.7.2`, the bundled **RadixArk `dflash2`** drafter beat both the updated `2026-12-07` official `mtp` weights (`+14.8%` 2-way pure, `+9.6%` at 128K, `+4.3%` prose, `+2.9%` JSON on `v0.7.2`) and `incoai/Qwen4-35B-A3B-DFlash2` (lossless A-B-B-A across short/40K/128K: higher acceptance on 5/5 tasks). We now recommend **100% lossless `dflash2`** (`configs/longctx-2x512k-nvfp4.json`, `relaxed-drafting` omitted).
+
+---
+
+## Headline Multi-Agent & Production Results
 
 ### 1. Controlled Multi-Agent Benchmark (`bench/bench_swarm.py`, `SC117` NVFP4 Pack)
 
@@ -56,7 +80,9 @@ To answer *"why tune 4 concurrent slots on one 12 GB GPU instead of running 1 ag
 - **Hardware throughput vs. context fatigue:** On a single memory-bandwidth-bound RTX 5070, Solo finished 2m 50s sooner overall because single-slot MoE decode gets full bandwidth and generated fewer verification tokens — but stuffing all 4 subsystems into a single `215K` window introduced context fatigue (`5` real bugs: transaction over-eviction, `capacity=nan`, Python `False == 0` query leak, spurious trailing newline in patcher).
 - **Isolated 4-way swarm wins on code quality & time-to-first-deliverable:** Each subagent kept a fresh reasoning budget, wrote deeper self-tests (e.g., the swarm patcher ran 400 randomized GNU `diff`/`patch` cross-checks on its own), delivered the first module **2.5× sooner (`5m 22s`)**, and cut real bugs by **40% (`3` vs `5`)** — while the exact same config handled both the `215K` solo run and the `317K` 4-way swarm seamlessly.
 
-### 4. Custom CUDA Kernel Patch (`patches/basalt-v0.7.1-nvfp4-swarm-kernels.patch`)
+### 4. Historical v0.7.1 Custom CUDA Kernel Patch (`patches/basalt-v0.7.1-nvfp4-swarm-kernels.patch`)
+
+> **Superseded by stock Basalt v0.7.2:** All three optimizations below (NVFP4 continuous batching, 16-row 1-GPU batch windows, and Tensor-Core NVFP4 prefill) are now built into — and outperformed by — stock **Basalt v0.7.2**. The patch and numbers below are preserved for `v0.7.1` reproducibility.
 
 Stock Basalt v0.7.1 had three bottlenecks for 4×256K `--kv nvfp4` swarms on 12 GB GPUs:
 1. **`nvfp4` disabled continuous batching (`kv_batch.hpp`):** slots took sequential solo turns (`4×` dense trunk & LM head bandwidth) instead of sharing one batched CUDA graph.
@@ -91,19 +117,22 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 ninja -C build basalt qsa_seg_parity qsa_prompt_attn_parity qwen4exp_kv_batch_test prefill_layout_test
 ```
 
-### 5. Long-Uptime Production Validation (`4×256K` + `2×512K` Patched `k02`, ~15 Hours Total)
+### 5. Long-Uptime Production Validation (~55 Hours Wall / 415.2M Tokens Total)
 
-Measured directly from continuous production coding-agent workloads on the patched `nvfp4-swarm-kernels` binary:
+Measured directly from continuous real-world multi-agent coding workloads on a single 12 GB RTX 5070:
 
-| Live Production Run | Uptime | Turns | Prompt Tokens (Cached) | Output Generated | Peak Ctx | Median / Peak Decode | Median TTFT | Crashes / OOMs |
+| Live Production Run | Active Span | Turns | Prompt Tokens (Cached) | Output Generated | Peak Ctx | Median / Peak Decode | Warm TTFT | Crashes / OOMs |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`4×256K` (`c=3584`)** | 6h 53m | `962` | `99.8M` (**`96.7%`**) | `1.31M tok` | `248,904` | `187.2` / **`357.5 tok/s`** | `0.40 s` | **`0`** |
-| **`2×512K` (`c=2048`)** | 7h 50m | `560` | `70.9M` (**`97.5%`**) | `863K tok` | **`309,343`** | **`194.4`** / `352.2 tok/s` | **`0.30 s`** | **`0`** |
+| **`v0.7.1 k02` `4×256K` (`c=3584`)** | 6.9 h | `962` | `99.8M` (**`96.7%`**) | `1.31M tok` | `248,904` | `187.2` / `357.5 tok/s` | `0.40 s` | **`0`** |
+| **`v0.7.1 k02` `2×512K` (`c=2048`)** | 7.8 h | `560` | `70.9M` (**`97.5%`**) | `863K tok` | `309,343` | **`194.4`** / `352.2 tok/s` | **`0.30 s`** | **`0`** |
+| **`v0.7.2` stock `2×512K` lossless** | 13.3 h | `421` | `95.4M` (**`99.1%`**) | `645K tok` | **`431,670`** | `177.3` / `297.5 tok/s` *(**`177.9` @ `418.5K`**!)* | `0.40 s` | **`0`** *(`0.0%` PCIe)* |
+| **All-Time Cumulative (55h wall)** | **52.8 h** | **`3,513`** | **`410.5M` (`97.2%`)** | **`4.65M tok`** | **`431,670`** | **`189.7` / `384.5 tok/s`** | **`0.30 s`** | **`0`** |
 
-- **Why `2×512K` works so cleanly on 12 GB (`configs/longctx-2x512k-nvfp4.json`):** Qwen4-35B-A3B has native `1,048,576` context (no YaRN needed), and `2 × 512K` uses the exact same `1,048,576` total cell ceiling as `4 × 256K` while freeing 2 slots of fixed delta-net state (`+94` extra resident VRAM experts: `3,988 → 4,082` slots, `910,848` elastic VRAM KV cells). Overnight coding jobs climbed past `309K` context with zero compaction crashes while holding `194.4 tok/s` median and `0.30 s` TTFT.
+- **Live `400K+` proof on stock `v0.7.2` (12 GB VRAM):** Across **26 live coding turns past `400K` context** (peaking at `431,670` tokens), stock `v0.7.2` ran with **`0.0%` PCIe expert spills** and hit **`177.9 tok/s` (`1,086` tokens generated, `0.6 s` TTFT) at `418,515` context**.
+- **Why `2×512K` works so cleanly on 12 GB (`configs/longctx-2x512k-nvfp4.json`):** Qwen4-35B-A3B has native `1,048,576` context (no YaRN needed), and `2 × 512K` uses the exact same `1,048,576` total cell ceiling as `4 × 256K` while freeing 2 slots of fixed delta-net state (`9.2 GiB` VRAM residency on `v0.7.2`, **`935,168`** elastic VRAM KV cells).
 - **Linux 32 GB host tuning for multi-day uptime:**
-  - Use **`conversation-cache-mib: 2048`** (letting the `32 GiB` NVMe disk cache hold older parked threads, which survive restarts).
-  - Use **`idle-unload: 1800`** instead of `idle-sleep` on 32 GB RAM hosts (`idle-sleep` refuses to suspend unless GPU state fits in free RAM with `8 GiB` to spare; `idle-unload` frees all `11.3 GiB` VRAM + `23 GiB` RAM after 30 min idle and auto-reloads in `~9 s` on the next request while keeping the `32 GiB` NVMe cache warm).
+  - Use **`conversation-cache-mib: 2048`** (letting `v0.7.2`'s non-blocking `32 GiB` NVMe disk cache hold older parked threads, which survive restarts).
+  - Use **`idle-unload: 1800`** instead of `idle-sleep` on 32 GB RAM hosts (`idle-sleep` refuses to suspend unless GPU state fits in free RAM with `8 GiB` to spare; `idle-unload` frees all VRAM + RAM after 30 min idle and auto-reloads in `~10 s` on the next request while keeping the `32 GiB` NVMe cache warm).
   - Set **`vm.swappiness=10`** (`sudo sysctl -w vm.swappiness=10`) so Linux evicts `.basalt` disk page cache before pushing Basalt's parked RAM caches to swap.
 
 ---
@@ -128,7 +157,7 @@ Sweeping `resident-budget-gib` revealed a sharp sweet spot:
 ### 2. `kv: "nvfp4"` + `max-running: 4` Unlocks 914K Elastic VRAM KV + 1.64 GiB Snapshots
 - On `int8` KV, 12 GB VRAM holds `~551K` elastic KV tokens and each `216K` parked conversation snapshot is **`2.63 GiB`** — causing 4×216K to trip the RAM/swap watchdog.
 - On **`nvfp4` KV**, the elastic VRAM pool expands to **`914,176` tokens** (`7.4 GiB` ceiling across 4 slots) and each `216K` snapshot drops to **`1.64 GiB`** — letting all 4 subagents stay parked in RAM + NVMe and restore in **`110–160 ms`** with `4/4` exact needle accuracy.
-- **Honest trade-off (stock v0.7.1 vs patched):** On **stock v0.7.1**, cold uncached prefill on `nvfp4` is `~6.4–6.8K tok/s` vs `~11.5–12.3K tok/s` on `int8` (though warm multi-turn turns hit 99%+ cache). With our [`patches/basalt-v0.7.1-nvfp4-swarm-kernels.patch`](patches/basalt-v0.7.1-nvfp4-swarm-kernels.patch) Tensor-Core block-union NVFP4 kernel, cold `nvfp4` prefill jumps to **`11.6–12.2K tok/s` (peak `13.5K tok/s`, `11.1K tok/s` @ 216K)** — matching/beating `int8` with half the KV footprint! If you stay on stock binaries and run only 1–2 streams of one-shot cold prompts, use `configs/fast-prefill-2x256k-int8.json`.
+- **Stock `v0.7.2` eliminates the old `nvfp4` prefill trade-off:** On stock `v0.7.1`, cold uncached `nvfp4` prefill was `~6.4–6.8K tok/s` vs `~11.5–12.3K tok/s` on `int8`. On **stock `v0.7.2`**, the new fused `KV3_NVFP4` Tensor-Core kernel hits **`12.9–13.0K tok/s`** at both 40K and 128K — beating `int8` with half the KV footprint and zero custom patches. `configs/fast-prefill-2x256k-int8.json` is only needed if staying on unpatched `v0.7.1`.
 
 ### 3. The Conversation-Cache RAM Guard & `checkpoint-pool-mib: 1024`
 - Basalt enforces `parking_floor = max(conversation-cache-min-free-mib, ram-reserve-mib + 1024)`. Leaving `ram-reserve-mib` at default `2048` forces a `3,072 MiB` floor that blocks parking even when `conversation-cache-min-free-mib` is lowered. Setting **`ram-reserve-mib: 1024`** + **`conversation-cache-min-free-mib: 1536`** drops the effective guard cleanly to `2,048 MiB`, unlocking both `6 GiB` RAM parking and `32 GiB` NVMe overflow (`conversation-cache-eviction: "value"`).
@@ -145,37 +174,37 @@ Sweeping `resident-budget-gib` revealed a sharp sweet spot:
 
 ## Included Configurations
 
-| Config File | Use Case | KV | Slots × Ctx | Exactness | Cold Prefill | Notes |
+| Config File | Use Case | KV | Slots × Ctx | Exactness | Cold Prefill (`v0.7.2`) | Notes |
 |---|---|---|---:|---|---:|---|
-| [`configs/longctx-2x512k-nvfp4.json`](configs/longctx-2x512k-nvfp4.json) | **2-agent deep-context daily driver (recommended)** | `nvfp4` | **2 × 512K** | Exact greedy/JSON; `relaxed-drafting: 0.5` *(opt-in lossy)* | `~6.7K` stock / **`~12.1K` patched** | `4,082` VRAM experts, `911K` elastic KV, `idle-unload: 1800`, `c=2048` |
-| [`configs/swarm-4x256k-nvfp4.json`](configs/swarm-4x256k-nvfp4.json) | **4-agent parallel swarm** | `nvfp4` | **4 × 256K** | Exact greedy/JSON; `relaxed-drafting: 0.5` *(opt-in lossy)* | `~6.7K` stock / **`~12.1K` patched** | `4×216K` (`867K`) in `~80 s` patched, `0.41 s` TTFT |
-| [`configs/swarm-4x256k-nvfp4-lossless.json`](configs/swarm-4x256k-nvfp4-lossless.json) | **100% lossless 4-agent swarm** | `nvfp4` | **4 × 256K** | **100% bit-exact** | `~6.7K` stock / **`~12.1K` patched** | Strict lossless drafting |
-| [`configs/fast-prefill-2x256k-int8.json`](configs/fast-prefill-2x256k-int8.json) | **Stock binary fast cold prefill** | `int8` | **2 × 256K** | **100% bit-exact** | **`~11.5–12.2K tok/s`** | Only needed if staying on unpatched stock v0.7.1 |
+| [`configs/longctx-2x512k-nvfp4.json`](configs/longctx-2x512k-nvfp4.json) | **2-agent deep-context daily driver (recommended)** | `nvfp4` | **2 × 512K** | **100% lossless** *(Leviathan DFlash 2)* | **`12.9–13.0K tok/s`** | `9.2 GiB` VRAM, `935K` elastic KV, `idle-unload: 1800`, `c=2048` |
+| [`configs/swarm-4x256k-nvfp4-lossless.json`](configs/swarm-4x256k-nvfp4-lossless.json) | **100% lossless 4-agent swarm** | `nvfp4` | **4 × 256K** | **100% bit-exact** | **`~12.9K tok/s`** | Strict lossless 4-slot swarm |
+| [`configs/swarm-4x256k-nvfp4.json`](configs/swarm-4x256k-nvfp4.json) | **4-agent parallel swarm (`relaxed-drafting`)** | `nvfp4` | **4 × 256K** | Exact greedy/JSON; `relaxed-drafting: 0.5` *(opt-in lossy)* | **`~12.9K tok/s`** | `4×216K` (`867K`) validated, `0.41 s` TTFT |
+| [`configs/fast-prefill-2x256k-int8.json`](configs/fast-prefill-2x256k-int8.json) | **Legacy unpatched v0.7.1 fast cold prefill** | `int8` | **2 × 256K** | **100% bit-exact** | `~11.5–12.2K tok/s` | Only needed if staying on unpatched stock v0.7.1 |
 
-> **Compatibility:** All configs work with **any** `Qwen4-35B-A3B` NVFP4 Basalt v0.7+ pack (both the official [`jesdga/Qwen4-35B-A3B-Basalt`](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) and abliterated packs such as [`SC117/Qwen4-35B-A3B-abliterated-Basalt`](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-Basalt)).
+> **Compatibility:** All configs work with **any** `Qwen4-35B-A3B` NVFP4 Basalt v0.7+ pack (both the official [`jesdga/Qwen4-35B-A3B-Basalt`](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) and abliterated packs such as [`SC117/Qwen4-35B-A3B-abliterated-Basalt`](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-Basalt)). Note: Basalt `v0.7.2` changed the default `--max-running` to `1`, which all configs here override explicitly (`2` or `4`).
 
 ---
 
 ## Quickstart
 
-1. **Install [Basalt v0.7.1](https://github.com/jesdga95/basalt)** (Linux x64 CUDA 13 build) and download a `Qwen4-35B-A3B-NVFP4.basalt` pack (`~34.4 GB`).
+1. **Install stock [Basalt v0.7.2](https://github.com/jesdga95/basalt)** (Linux x64 CUDA 13 build — **no custom build needed**) and download a `Qwen4-35B-A3B-NVFP4.basalt` pack (`~34.4 GB`).
 2. **Copy a config** from `configs/` and replace `/path/to/...` with your model pack, `conv-cache` directory (on NVMe), and `qwen4.prof` path:
    ```bash
-   cp configs/swarm-4x256k-nvfp4.json basalt-daily-driver.json
+   cp configs/longctx-2x512k-nvfp4.json basalt-daily-driver.json
    mkdir -p /path/to/conv-cache
    ```
 3. **Launch Basalt:**
    ```bash
    LD_LIBRARY_PATH=/path/to/cuda-13 \
-     /path/to/basalt-v0.7.1-linux-x64/bin/basalt serve \
+     /path/to/basalt-v0.7.2-linux-x64/bin/basalt serve \
      --python /path/to/python3 \
      --config ./basalt-daily-driver.json
    ```
    Or install [`systemd/basalt-qwen4.service`](systemd/basalt-qwen4.service) as a user service (`~/.config/systemd/user/`).
 4. **Reproduce the swarm benchmark** (with the server stopped so the GPU is idle):
    ```bash
-   python3 bench/bench_swarm.py configs/swarm-4x256k-nvfp4.json my_run \
-     --basalt-dir /path/to/basalt-v0.7.1-linux-x64 \
+   python3 bench/bench_swarm.py configs/swarm-4x256k-nvfp4-lossless.json my_run \
+     --basalt-dir /path/to/basalt-v0.7.2-linux-x64 \
      --python-bin /path/to/python3 \
      --cuda-lib /path/to/cuda-13 \
      --model-pack /path/to/Qwen4-35B-A3B-NVFP4.basalt \
@@ -190,9 +219,12 @@ Sweeping `resident-budget-gib` revealed a sharp sweet spot:
 - **GPU:** NVIDIA GeForce RTX 5070 12 GB (`12,227 MiB` VRAM, Blackwell `sm_120`, measured `560.4 GB/s` GDDR7, `70.4 TFLOP/s` FP16, `28.9 GB/s` PCIe H2D), Driver `620.70.06`, CUDA 13 libraries
 - **CPU / RAM / Storage:** AMD Ryzen 9 7900X (12C/24T), `29 GiB` usable DDR5 (`56.6 GB/s` measured read), NVMe SSD (`WD PC SN560 1TB` / `2.8 GB/s` direct read)
 - **OS:** Ubuntu 26.10, Linux `7.3.0-11-generic`
-- **Engine:** `jesdga95/basalt` **`v0.7.1`** (`bin/basalt` SHA-256: `4362ea9a93ed1246f0ad0b50588070a95991645a9dc59c11f632fd87a1172f2c`)
+- **Engine:**
+  - **Current live:** stock `jesdga95/basalt` **`v0.7.2`** (`bin/basalt` SHA-256: `d3858c84155ff59c1127ed6d6ce5a848e2f14c2af0789fba3a2a592d147aee49`)
+  - **Prior swarm hill-climb:** `jesdga95/basalt` `v0.7.1` (`bin/basalt` SHA-256: `4362ea9a93ed1246f0ad0b50588070a95991645a9dc59c11f632fd87a1172f2c`)
 - **Tested Model Packs:**
-  - Swarm hill-climb (`Batches S1–S8`) & live run: `SC117/Qwen4-35B-A3B-abliterated-Basalt` (`rev 2b52525c9cf37fa8fd618a335158ed4f312aec0b`, SHA-256: `e61ae94815946348d8fa7bbf4de98b756c5b0bd681163989bdafa1ed3782a057`)
+  - Current live (`2×512K`, `v0.7.2` A/B & MTP/DFlash 2 comparison): `SC117/Qwen4-35B-A3B-abliterated-Basalt` (with official `2026-12-07` MTP delta applied in-place, RadixArk `dflash2` intact; SHA-256: `75c5399dafda59944137ffc470882b0e9fb006957697ee32deadefb84ed36edf`)
+  - Swarm hill-climb (`Batches S1–S8`): `SC117/Qwen4-35B-A3B-abliterated-Basalt` (`rev 2b52525c9cf37fa8fd618a335158ed4f312aec0b`, SHA-256: `e61ae94815946348d8fa7bbf4de98b756c5b0bd681163989bdafa1ed3782a057`)
   - Solo v0.7.0 baseline & 256K qualification: `jesdga/Qwen4-35B-A3B-Basalt` (`rev 8d5b27684bcfd9c4`, SHA-256: `82d6bdee6ec49ecf`)
 
 ---
@@ -201,6 +233,7 @@ Sweeping `resident-budget-gib` revealed a sharp sweet spot:
 
 Full A/B tables, rejected levers (e.g., why `--kv-resident`, `--ple-io ram`, `--vram-reserve-mib < 400`, `--checkpoint-pool-mib 384`, `--route-tail-skip 7`, and `int8` at `4×216K` were rejected), first-principles ceilings, and raw JSONL measurements live in:
 
+- [`docs/v072_ab_ledger.jsonl`](docs/v072_ab_ledger.jsonl) — raw 3-arm `v0.7.1 k02` vs stock `v0.7.2` (`dflash2` & `2026-12-07` `mtp`) `2×512K` lossless A/B JSONL
 - [`docs/PLAN.md`](docs/PLAN.md) — full experiment ledger (v0.7.0 solo, v0.7.1 deep hill-climb, Thinking-High quality gates, and Batches S1–S8 swarm runs)
 - [`docs/THEORY.md`](docs/THEORY.md) — memory budget & bandwidth ceiling arithmetic
 - [`docs/swarm_ledger.jsonl`](docs/swarm_ledger.jsonl) — raw 59-run JSONL output from `bench_swarm.py`

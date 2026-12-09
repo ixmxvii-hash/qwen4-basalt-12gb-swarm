@@ -1,14 +1,14 @@
 [Unit]
-Description=Basalt v0.7.1 Qwen4-35B-A3B NVFP4 Multi-Agent Swarm Server
+Description=Basalt v0.7.2 Qwen4-35B-A3B NVFP4 Daily Driver / Swarm Server
 After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/path/to/basalt-v0.7.1-linux-x64
+WorkingDirectory=/path/to/basalt-v0.7.2-linux-x64
 # Point LD_LIBRARY_PATH to CUDA 13 libraries if not installed system-wide
 Environment="LD_LIBRARY_PATH=/path/to/cuda-13"
 Environment="PYTHONUNBUFFERED=1"
-ExecStart=/path/to/basalt-v0.7.1-linux-x64/bin/basalt serve --python /path/to/python3 --config /path/to/swarm-4x256k-nvfp4.json
+ExecStart=/path/to/basalt-v0.7.2-linux-x64/bin/basalt serve --python /path/to/python3 --config /path/to/longctx-2x512k-nvfp4.json
 KillSignal=SIGTERM
 TimeoutStopSec=30
 Restart=on-failure
